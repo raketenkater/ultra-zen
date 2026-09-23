@@ -279,9 +279,9 @@ func SettingsJSON(hookCmd string) string {
 		"refreshInterval": 30,
 	}
 	settings := map[string]any{
-		"ultracode":    true,
-		"effortLevel":  defaultEffort,
-		"statusLine":   statusLine,
+		"ultracode":   true,
+		"effortLevel": defaultEffort,
+		"statusLine":  statusLine,
 		"hooks": map[string]any{
 			"PreToolUse": []map[string]any{
 				{
@@ -328,27 +328,32 @@ func Args(model, hookCmd string, userArgs []string) []string {
 	if !hasArg(userArgs, "--effort") {
 		out = append(out, "--effort", "ultracode")
 	}
-	out = append(out, workflowPromptArgs(userArgs)...)
 	out = append(out, researchArgs(userArgs)...)
-	out = append(out, userArgs...)
+	out = append(out, workflowPromptArgs(userArgs)...)
 	return out
 }
 
-// workflowPromptArgs appends the Workflow stallMs instruction to the session
-// system prompt. If the user already passed --append-system-prompt we merge
-// into theirs instead of adding a second one.
+// workflowPromptArgs returns all user arguments with exactly one merged append
+// prompt. Re-appending the originals would let the final flag discard our policy.
 func workflowPromptArgs(userArgs []string) []string {
-	out := append([]string(nil), userArgs...)
-	for i, arg := range out {
-		if arg == "--append-system-prompt" && i+1 < len(out) {
-			out[i+1] += "\n\n" + workflow.SystemPrompt
-			return []string{"--append-system-prompt", out[i+1]}
+	var out, prompts []string
+	for i := 0; i < len(userArgs); i++ {
+		arg := userArgs[i]
+		if arg == "--" {
+			out = append(out, userArgs[i:]...)
+			break
 		}
-		if strings.HasPrefix(arg, "--append-system-prompt=") {
-			return []string{"--append-system-prompt=" + arg + "\n\n" + workflow.SystemPrompt}
+		if arg == "--append-system-prompt" && i+1 < len(userArgs) {
+			i++
+			prompts = append(prompts, userArgs[i])
+		} else if strings.HasPrefix(arg, "--append-system-prompt=") {
+			prompts = append(prompts, strings.TrimPrefix(arg, "--append-system-prompt="))
+		} else {
+			out = append(out, arg)
 		}
 	}
-	return []string{"--append-system-prompt", workflow.SystemPrompt}
+	prompts = append(prompts, workflow.SystemPrompt)
+	return append([]string{"--append-system-prompt", strings.Join(prompts, "\n\n")}, out...)
 }
 
 // researchArgs configures web research for a non-Anthropic endpoint: the

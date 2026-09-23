@@ -2,6 +2,7 @@ package claude
 
 import (
 	"encoding/json"
+	"github.com/raketenkater/ultra-zen/internal/workflow"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -341,5 +342,65 @@ func TestResearchArgs(t *testing.T) {
 				t.Fatalf("researchArgs(%v) with uvx=%v = %v, want %v", tc.user, tc.uvx, got, tc.want)
 			}
 		})
+	}
+}
+
+// User prompts and ordinary CLI arguments must survive without a later duplicate
+// flag replacing the launcher's research/timeout guidance.
+func TestArgsMergeAppendedPromptWithoutOverride(t *testing.T) {
+	original := uvxPresent
+	uvxPresent = func() bool { return false }
+	t.Cleanup(func() { uvxPresent = original })
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"default", []string{"--model", "custom", "-p", "task"}, nil},
+		{"separate", []string{"--append-system-prompt", "user instruction", "--model", "custom", "-p", "task"}, []string{"user instruction"}},
+		{"equals", []string{"--append-system-prompt=user instruction", "--model", "custom", "-p", "task"}, []string{"user instruction"}},
+		{"multiple", []string{"--append-system-prompt", "first instruction", "--append-system-prompt=second instruction", "--model", "custom", "-p", "task"}, []string{"first instruction", "second instruction"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := append([]string(nil), tc.args...)
+			got := Args("default", "hook", tc.args)
+			count := 0
+			prompt := ""
+			for i, arg := range got {
+				if arg == "--append-system-prompt" {
+					count++
+					if i+1 < len(got) {
+						prompt = got[i+1]
+					}
+				}
+				if strings.HasPrefix(arg, "--append-system-prompt=") {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("%d append flags, want one: %v", count, got)
+			}
+			if !strings.Contains(prompt, workflow.SystemPrompt) {
+				t.Fatal("launcher policy lost")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(prompt, want) {
+					t.Fatalf("user instruction lost: %s", want)
+				}
+			}
+			if !reflect.DeepEqual(tc.args, before) {
+				t.Fatal("mutated caller's args")
+			}
+			if !reflect.DeepEqual(got[len(got)-4:], []string{"--model", "custom", "-p", "task"}) {
+				t.Fatalf("passthrough changed: %v", got)
+			}
+		})
+	}
+}
+
+func TestAppendedPromptPreservesEndOfOptions(t *testing.T) {
+	got := workflowPromptArgs([]string{"--", "--append-system-prompt=literal task"})
+	if !reflect.DeepEqual(got[2:], []string{"--", "--append-system-prompt=literal task"}) {
+		t.Fatalf("changed literal task after --: %v", got)
 	}
 }

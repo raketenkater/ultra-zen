@@ -578,6 +578,13 @@ budget (`--effort ultracode`): the injected `--settings` payload carries
 always wins.
 
 ### Web research
+The launcher adds research guidance: inspect local evidence first, then consult
+current primary sources for unfamiliar designs, backend/API support, significant
+approach comparisons and unexplained failures. Reuse findings, cite sources and
+validate locally. Routine edits do not require a web search. This is model
+guidance, not a guarantee that research occurred. Custom appended prompts are
+merged with this guidance, preserving the user's other arguments.
+
 The Anthropic-only `WebSearch` tool cannot run against the local proxy, so
 when `uvx` is present it is disabled and replaced with a no-key DuckDuckGo MCP
 (`mcp__ddg-search__search`, `mcp__ddg-search__fetch_content`). The three flags
