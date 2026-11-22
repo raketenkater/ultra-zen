@@ -303,6 +303,25 @@ func newFakeProvider(t *testing.T, models ...string) *fakeProvider {
 	}
 	fp := &fakeProvider{Models: models}
 	mux := http.NewServeMux()
+	// Chat completions answer in the model's own name, so a test can tell which
+	// route served a turn — the thing a mid-session switch changes.
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-fake",
+			"model": req.Model,
+			"choices": []any{map[string]any{
+				"index":         0,
+				"message":       map[string]any{"role": "assistant", "content": "served by " + req.Model},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+		})
+	})
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		type entry struct {
 			ID            string `json:"id"`

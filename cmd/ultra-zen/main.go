@@ -430,6 +430,12 @@ func main() {
 		cmdKeys(os.Args[2:])
 		return
 	}
+	// `switch` retargets the model of the session running in this directory,
+	// without restarting Claude Code. See switch.go.
+	if len(os.Args) > 1 && os.Args[1] == "switch" {
+		cmdSwitch(os.Args[2:])
+		return
+	}
 	// `usage` (alias `statusline`) prints a one-line per-provider usage snapshot
 	// for Claude Code's statusline from the running proxy. Missing proxy => print
 	// "no running ultra-zen proxy" and exit 0 so the statusline never error-spams.
@@ -1425,6 +1431,19 @@ func main() {
 	go models.RefreshIntelligenceMaybe(nil)
 
 	env := claude.Env(srv.BaseURL(), selected.ID, fast, selected.ContextLength)
+	// A stale ANTHROPIC_MODEL inherited from the launching shell must not shadow
+	// the model the user just picked. Claude Code reads that variable in
+	// preference to the model saved by /model and reports it as "new sessions use
+	// that while it is set" — so a variable left over from an earlier session
+	// silently pins every session launched from that shell, and the user's pick
+	// appears not to take effect. ultra-zen sets ANTHROPIC_MODEL to the selected
+	// model for the claude child (see claude.Env); the *launcher's* own
+	// environment is what leaks, so clear it here for the proxy and this process
+	// too, and say so when one was found.
+	if stale := os.Getenv("ANTHROPIC_MODEL"); stale != "" && stale != selected.ID {
+		fmt.Fprintf(os.Stderr, "  note       ignored inherited ANTHROPIC_MODEL=%s (this session uses %s)\n", stale, selected.ID)
+		_ = os.Unsetenv("ANTHROPIC_MODEL")
+	}
 
 	// Resolve the ultra-zen binary path so the Workflow PreToolUse hook can
 	// invoke `ultra-zen workflow-hook` by absolute path (works even if ultra-zen
@@ -1470,7 +1489,20 @@ func main() {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	// A live launch records its proxy so `uz switch` can find THIS conversation's
+	// proxy rather than whichever one wrote the shared cache file last.
+	if sessionSpec != nil {
+		markSessionLive(cacheDir, sessionSpec.ID, srv.BaseURL())
+	}
 	runErr := cmd.Run()
+	if sessionSpec != nil {
+		if sw := srv.LastModelSwitch(); sw != nil {
+			fmt.Fprintf(os.Stderr, "[ultra-zen] model switched during the session: %s (%s). `uz resume` will reopen on it.\n", sw.Model, sw.Provider)
+			sessionLaunchArgs = applySwitchToLaunchArgs(sessionLaunchArgs, selected.ID, sw.Model, sw.Provider)
+			selected.ID = sw.Model
+			*provider = sw.Provider
+		}
+	}
 	// Record on exit as well as on launch: the workflow run ID is assigned
 	// inside Claude Code, so only now is the resume handle complete.
 	refreshSessionRecord(cacheDir, sessionSpec, *provider, selected.ID, *workerModel, *fastModel, *port, sessionLaunchArgs)

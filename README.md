@@ -418,6 +418,31 @@ and relevant pacing/port flags. Selecting the TUI's Resume row therefore
 reopens the recorded provider directly instead of opening another picker or
 falling back to the default provider.
 
+### Changing the model mid-session
+
+A Claude Code session's model is fixed at launch: `/model` only saves a default
+for *new* sessions, and the running client keeps sending the id ultra-zen
+exported at startup. To actually change what answers your next turn, without
+restarting the conversation:
+
+```bash
+uz switch --list                  # what this session can switch to
+uz switch glm-5.3                 # bare gateway id
+uz switch claude-saia-qwen3.8-27b # the id /model shows
+```
+
+The switch rebinds the running proxy, so the very next turn is served by the new
+model; the recorded session is updated too, so `uz resume` reopens on it. A bare
+id that several providers offer resolves to the provider the session launched
+on (the same list `uz --list` shows). An unknown model is refused rather than
+binding the session to a route that cannot answer — and the reply's `model`
+field always names the route that actually served the turn, so a fallback can
+never masquerade as your pick.
+
+`uz switch` finds the session by working directory and its own recorded proxy
+URL, so it is safe with several sessions live at once; `--session <id>` or
+`--port <port>` name one explicitly.
+
 ### Resilient free-model pool
 
 `--free-model <provider:model>` creates an ordered, cross-provider free-model
@@ -603,6 +628,8 @@ ultra-zen setup                   # install binary + uz symlink, verify PATH
 ultra-zen setup providers         # key status table + add missing keys
 ultra-zen sessions                # list recorded resumable sessions (this dir)
 ultra-zen resume                  # reopen the newest one
+ultra-zen switch <model>          # change the model of the RUNNING session
+ultra-zen switch --list           # models that session can switch to
 ultra-zen usage                   # one-line per-provider usage (statusline hook)
 ultra-zen workflow-hook           # internal: Workflow stallMs rewrite (PreToolUse)
 ```

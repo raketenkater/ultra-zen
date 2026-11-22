@@ -30,6 +30,9 @@ type sessionSpec struct {
 	Resume   bool
 	Workflow *session.Workflow
 	Cached   int
+	// ProxyURL describes the live launch so `uz switch` can find the proxy
+	// serving this exact conversation (many sessions may be live at once).
+	ProxyURL string
 }
 
 // claudeProjectsDir is where Claude Code keeps per-project session state.
@@ -187,6 +190,7 @@ func recordSession(cacheDir string, spec *sessionSpec, provider, model, workerMo
 		Port:        port,
 		LaunchArgs:  launchArgs,
 		Workflow:    spec.Workflow,
+		ProxyURL:    spec.ProxyURL,
 	}
 	if err := session.Save(cacheDir, rec); err != nil {
 		fmt.Fprintf(os.Stderr, "[ultra-zen] could not record session for resume: %v\n", err)
@@ -297,9 +301,19 @@ func refreshSessionRecord(cacheDir string, spec *sessionSpec, provider, model, w
 	}
 	if spec.Resume {
 		// A resumed session keeps its original recorded shape; only the
-		// workflow pointer is refreshed above.
+		// workflow pointer (and the live-launch fields) are refreshed.
 		if rec, err := session.Load(cacheDir, spec.ID); err == nil {
 			rec.Workflow = spec.Workflow
+			// A switch during a resumed session must still be remembered, or the
+			// next resume silently reverts to the model it reopened with.
+			if rec.Model != model || (provider != "" && rec.Provider != provider) {
+				rec.LaunchArgs = applySwitchToLaunchArgs(rec.LaunchArgs, rec.Model, model, provider)
+				rec.Model, rec.Provider = model, provider
+			}
+			// This launch's proxy is about to die with the process; leaving the
+			// URL behind would make `uz switch` probe a dead port after every
+			// resume.
+			rec.ProxyURL = ""
 			if saveErr := session.Save(cacheDir, rec); saveErr != nil {
 				fmt.Fprintf(os.Stderr, "[ultra-zen] could not update session record: %v\n", saveErr)
 			}
@@ -367,6 +381,54 @@ func parseSessionResumeArgs(args []string) (target string, overrides []string) {
 		}
 	}
 	return target, overrides
+}
+
+// applySwitchToLaunchArgs rewrites a recorded launch argv so it names the model
+// the session ended on. The launch shape is not fixed — a TUI launch records
+// `<model> --provider ...`, while a command-line launch records its flags
+// verbatim and the model can sit anywhere among them — so the old model id is
+// located by value rather than by position. A --model flag wins when present,
+// then the first bare token equal to the old id, and only as a last resort the
+// leading positional.
+func applySwitchToLaunchArgs(args []string, oldModel, newModel, newProvider string) []string {
+	out := append([]string(nil), args...)
+	for i := 0; i+1 < len(out); i++ {
+		if out[i] == "--model" {
+			out[i+1] = newModel
+			return setLaunchFlag(out, "--provider", newProvider)
+		}
+	}
+	if oldModel != "" {
+		for i, tok := range out {
+			if tok == oldModel {
+				out[i] = newModel
+				return setLaunchFlag(out, "--provider", newProvider)
+			}
+		}
+	}
+	if len(out) > 0 && !strings.HasPrefix(out[0], "-") {
+		out[0] = newModel
+	}
+	return setLaunchFlag(out, "--provider", newProvider)
+}
+
+// setLaunchFlag replaces a valued flag in place, or appends it.
+func setLaunchFlag(args []string, flag, value string) []string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag {
+			out := append([]string(nil), args...)
+			out[i+1] = value
+			return out
+		}
+	}
+	for i := range args {
+		if strings.HasPrefix(args[i], flag+"=") {
+			out := append([]string(nil), args...)
+			out[i] = flag + "=" + value
+			return out
+		}
+	}
+	return append(args, flag, value)
 }
 
 // applyResumeOverrides layers override flags onto a recorded launch,
@@ -534,5 +596,15 @@ func cmdSessionResume(target string, overrides []string) {
 		}
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+// markSessionLive publishes the live proxy URL for this session id.
+func markSessionLive(cacheDir, sessionID, proxyURL string) {
+	if cacheDir == "" || sessionID == "" || proxyURL == "" {
+		return
+	}
+	if err := session.MarkLive(cacheDir, sessionID, proxyURL); err != nil {
+		fmt.Fprintf(os.Stderr, "[ultra-zen] could not mark session live for `uz switch`: %v\n", err)
 	}
 }

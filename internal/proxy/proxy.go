@@ -143,9 +143,68 @@ type Server struct {
 	// the plain Zen id and the provider-qualified id) to the upstream that
 	// serves it. It is built once at New from cfg.Upstreams.
 	modelRoute map[string]Upstream
+	// launchUpstream is the route configured at startup. It stays fixed while
+	// cfg.primaryUpstream() is the CURRENT primary, which a /model switch can
+	// replace mid-session (see handleSetModel). Auto-rotation's worker split and
+	// the pool's index-0 slot both refer to this launch route, so the two can
+	// drift apart without breaking either.
+	launchUpstream Upstream
+	// cfgMu guards the cfg fields a mid-session model switch mutates: Model,
+	// BaseURL, Provider, APIKey, Kind, AccountID, ContextLength. Handlers read
+	// them through s.primary(), never directly.
+	cfgMu sync.RWMutex
 	// usageTracker records per-provider usage exposed at /v1/usage and fed by the
 	// request path (rate-limit headers, exhaustion) and the background poller.
 	usage *usageTracker
+	// lastSwitch records the most recent mid-session model change so the
+	// launcher can report, after Claude Code exits, what the user ended on. It
+	// also lets the launcher write that choice back to the session record, so a
+	// later `uz resume` reopens on the model the user actually settled on
+	// instead of whatever the session started with.
+	lastSwitchMu sync.Mutex
+	lastSwitch   *ModelSwitch
+}
+
+// ModelSwitch describes a completed mid-session model change.
+type ModelSwitch struct {
+	Requested string    `json:"requested"` // the id the client sent
+	Model     string    `json:"model"`     // the model actually bound
+	Provider  string    `json:"provider"`
+	At        time.Time `json:"at"`
+}
+
+// primary returns the current primary upstream under the config lock, so a
+// concurrent /model switch cannot be read half-applied.
+func (s *Server) primary() Upstream {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg.primaryUpstream()
+}
+
+// launchPrimary returns the route configured at startup, independent of any
+// mid-session switch.
+func (s *Server) launchPrimary() Upstream { return s.launchUpstream }
+
+// launchIDs returns every spelling of the launch-time model id — the plain id
+// (what ANTHROPIC_MODEL carries and Claude Code sends on every turn), the
+// provider-qualified one, and the advertised claude-prefixed one.
+//
+// This matters because after `uz switch`, Claude Code keeps sending the launch
+// id: /model only saves a default for new sessions, and the running client's
+// model is pinned. So that id must be read as "no pick", not as a /model
+// selection — otherwise the launch model wins over the switch and the switch
+// silently does nothing.
+func launchIDs(launch Upstream) map[string]bool {
+	ids := make(map[string]bool, 3)
+	if launch.Model == "" {
+		return ids
+	}
+	ids[launch.Model] = true
+	if launch.Provider != "" {
+		ids[launch.Provider+"/"+launch.Model] = true
+		ids[ClaudeModelID(launch.Provider, launch.Model)] = true
+	}
+	return ids
 }
 
 const (
@@ -177,12 +236,17 @@ func New(cfg Config) *Server {
 		strikes:        make([]int, 1+len(cfg.Fallbacks)),
 		deadSelectable: make(map[string]bool),
 		modelRoute:     buildModelRoute(cfg),
+		launchUpstream: cfg.primaryUpstream(),
 		usage:          newUsageTracker(),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/messages", s.handleMessages)
 	mux.HandleFunc("/v1/models", s.handleModels)
 	mux.HandleFunc("/v1/usage", s.handleUsage)
+	// /v1/switch-model lets a running session change its primary model without
+	// a restart. Loopback-only, and only a model this proxy already knows how
+	// to reach can be selected.
+	mux.HandleFunc("/v1/switch-model", s.handleSwitchModel)
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/", s.handleHealth) // any other path -> health
 	s.srv = &http.Server{
@@ -278,6 +342,8 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		"schema":    "ultra-zen/usage/v1",
 		"server":    map[string]any{"url": s.baseURL},
 		"providers": s.usage.getRows(),
+		"model":     s.primary().Model,
+		"switch":    s.LastModelSwitch(),
 	})
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -458,7 +524,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(models) == 0 {
-		models = append(models, entry(s.cfg.Model, "", false, 0))
+		models = append(models, entry(s.primary().Model, "", false, 0))
 	}
 	out := map[string]any{
 		"object":   "list",
@@ -531,11 +597,7 @@ func buildModelRoute(cfg Config) map[string]Upstream {
 		// Plain Zen id, the provider-qualified spelling, and the claude-prefixed
 		// advertised id (what /v1/models shows and /model sends back) so every
 		// form a /model switch might send resolves to the same upstream.
-		m[u.Model] = u
-		if u.Provider != "" {
-			m[u.Provider+"/"+u.Model] = u
-			m[ClaudeModelID(u.Provider, u.Model)] = u
-		}
+		registerRoute(m, u)
 	}
 	add(cfg.primaryUpstream())
 	// Prefer cfg.Upstreams (primary + fallbacks + every selectable model the
@@ -543,14 +605,222 @@ func buildModelRoute(cfg Config) map[string]Upstream {
 	// right gateway. Fall back to cfg.Fallbacks for callers (tests) that only set
 	// the rotation pool. Re-adding the primary is harmless: map keys overwrite
 	// with the identical struct.
+	//
+	// A plain gateway id can be offered by several providers (`glm-5.3` on Zen
+	// and on saia). registerRoute keeps the first entry it sees for an ambiguous
+	// spelling, and the loop is ordered so the configured provider is registered
+	// before the others — the user picked their models from that provider's
+	// catalog, so a bare id must mean that one.
 	src := cfg.Upstreams
 	if len(src) == 0 {
 		src = cfg.Fallbacks
 	}
+	// Two passes so the configured provider owns every bare id it offers before
+	// any other provider can claim the same spelling.
 	for _, u := range src {
-		add(u)
+		if u.Provider == cfg.Provider {
+			add(u)
+		}
+	}
+	for _, u := range src {
+		if u.Provider != cfg.Provider {
+			add(u)
+		}
 	}
 	return m
+}
+
+// routeFor resolves a model id in this session's route table. It reports
+// whether the id names a route at all, which separates a /model pick from the
+// primary's own spelling (not a pick) and from free text nothing serves.
+// The table is guarded by cfgMu because `uz switch` rebinds it while requests
+// are in flight; an unguarded read races the write and can abort the process
+// with "concurrent map read and map write".
+func (s *Server) routeFor(id string) (Upstream, bool) {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	u, ok := s.modelRoute[id]
+	return u, ok
+}
+
+// handleSwitchModel changes this running proxy's primary model. When no Claude
+// Code /model pick is active, the primary is exactly what the client gets: the
+// request's model id falls through to cfg.Model and the launch-time model was
+// baked into ANTHROPIC_MODEL, so without this a user is stuck on whatever they
+// started with.
+//
+// Since Claude Code's /model picker accepts anything typed into it, a pick that
+// has no route is not a routing problem but a binding problem — the user means
+// "make this my model". So a model already routable simply becomes the primary;
+// an unknown model is resolved through resolveUnknown (which asks the
+// providers' catalogs) and refused when nothing can serve it.
+//
+// The target is resolved from the same route table /model uses, so every
+// spelling that /model can send (plain, provider-qualified, claude-prefixed)
+// works here too. Loopback only: this mutates the session's routing.
+func (s *Server) handleSwitchModel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	remote := strings.TrimSpace(strings.Split(r.RemoteAddr, ":")[0])
+	if remote != "127.0.0.1" && remote != "::1" {
+		http.Error(w, "switch-model is loopback only", http.StatusForbidden)
+		return
+	}
+	var req struct {
+		Model string `json:"model"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	target, err := s.SwitchModel(req.Model)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"model":    target.Model,
+		"provider": target.Provider,
+		"baseURL":  target.BaseURL,
+	})
+}
+
+// SwitchModel makes the given model id the primary for subsequent requests and
+// returns the route it resolved to. Every spelling the /model picker can send
+// is accepted: the advertised claude-prefixed id, the provider-qualified id,
+// and the plain gateway id.
+//
+// It deliberately does NOT touch the request's routing per se — instead the
+// switch is a change of what the plain/absent model means. Claude Code keeps
+// sending the id it picked, which routes as an explicit pick anyway; a client
+// that sends its launch model (or nothing) now lands on the new primary.
+func (s *Server) SwitchModel(id string) (Upstream, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Upstream{}, fmt.Errorf("model is required")
+	}
+	if strings.HasPrefix(id, "claude-group-") {
+		return Upstream{}, fmt.Errorf("model group %q is a section header, not a selectable model", id)
+	}
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	target, ok := s.pickRouteLocked(id)
+	if !ok {
+		if resolved, err := s.resolveUnknownLocked(id); err != nil {
+			return Upstream{}, err
+		} else {
+			target = resolved
+		}
+	}
+	applyPrimary(&s.cfg, target)
+	// Register the bound route under every spelling so later requests that
+	// name it (and /v1/models advertising) resolve deterministically instead of
+	// taking the unknown-pick path again. A switch is authoritative, so it also
+	// takes over a bare id that another provider had claimed: the user just said
+	// which model this session runs.
+	registerRouteForce(s.modelRoute, target)
+	s.lastSwitchMu.Lock()
+	s.lastSwitch = &ModelSwitch{Requested: id, Model: target.Model, Provider: target.Provider, At: time.Now().UTC()}
+	s.lastSwitchMu.Unlock()
+	return s.cfg.primaryUpstream(), nil
+}
+
+// LastModelSwitch returns the most recent mid-session model change, or nil when
+// the session never switched.
+func (s *Server) LastModelSwitch() *ModelSwitch {
+	s.lastSwitchMu.Lock()
+	defer s.lastSwitchMu.Unlock()
+	if s.lastSwitch == nil {
+		return nil
+	}
+	cp := *s.lastSwitch
+	return &cp
+}
+
+// registerRoute adds u to a model-route table under its plain id, its
+// provider-qualified spelling, and its advertised claude-prefixed id.
+func registerRoute(m map[string]Upstream, u Upstream) {
+	if u.Model == "" {
+		return
+	}
+	// A bare model id offered by several providers keeps the first registration:
+	// callers order the catalog so the session's own provider comes first, and
+	// later same-named entries must not silently steal the spelling.
+	if _, seen := m[u.Model]; !seen {
+		m[u.Model] = u
+	}
+	if u.Provider != "" {
+		m[u.Provider+"/"+u.Model] = u
+		m[ClaudeModelID(u.Provider, u.Model)] = u
+	}
+}
+
+// registerRouteForce is registerRoute for an authoritative binding (a switch):
+// the plain id is overwritten even when another provider already claimed it.
+func registerRouteForce(m map[string]Upstream, u Upstream) {
+	if u.Model == "" {
+		return
+	}
+	m[u.Model] = u
+	if u.Provider != "" {
+		m[u.Provider+"/"+u.Model] = u
+		m[ClaudeModelID(u.Provider, u.Model)] = u
+	}
+}
+
+// applyPrimary rewrites the mutable primary fields of cfg from route u.
+func applyPrimary(cfg *Config, u Upstream) {
+	cfg.Provider = u.Provider
+	cfg.BaseURL = u.BaseURL
+	cfg.APIKey = u.APIKey
+	cfg.Model = u.Model
+	cfg.Kind = u.Kind
+	cfg.AccountID = u.AccountID
+	if u.ContextLength > 0 {
+		cfg.ContextLength = u.ContextLength
+	}
+}
+
+// pickRouteLocked resolves a model id in the route table, preferring the
+// session's own provider when the id is ambiguous.
+//
+// Plain gateway ids are ambiguous: `glm-5.3` exists on more than one provider,
+// and the route table keeps one entry per spelling. A user who reads
+// `uz --list` (which lists the provider they launched on) and then types that
+// model must land on the model they saw, not on whichever provider happened to
+// register the spelling last. Callers must hold cfgMu.
+func (s *Server) pickRouteLocked(id string) (Upstream, bool) {
+	u, ok := s.modelRoute[id]
+	if !ok {
+		return Upstream{}, false
+	}
+	if u.Provider == s.cfg.Provider || strings.Contains(id, "/") || strings.HasPrefix(id, "claude-") {
+		return u, true
+	}
+	// An unqualified id that resolves to another provider: prefer this
+	// session's provider for the same model, when it offers one.
+	for _, cand := range s.cfg.Upstreams {
+		if cand.Model == id && cand.Provider == s.cfg.Provider {
+			return cand, true
+		}
+	}
+	return u, true
+}
+
+// resolveUnknownLocked tries to bind a model id that no loaded catalog
+// advertised. Callers must hold cfgMu.
+func (s *Server) resolveUnknownLocked(id string) (Upstream, error) {
+	// Already-known upstream with a model we can match by suffix (helps a typo'd
+	// or differently-cased advertised id).
+	for _, u := range s.cfg.Upstreams {
+		if strings.EqualFold(u.Model, id) || strings.EqualFold(ClaudeModelID(u.Provider, u.Model), id) {
+			return u, nil
+		}
+	}
+	return Upstream{}, fmt.Errorf("unknown model %q: run /model to pick one from the advertised catalog", id)
 }
 
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
@@ -576,14 +846,30 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	// fallback pool replaces the worker split and gives every role the same
 	// resilient route, so a main-loop or subagent request can continue on the
 	// next free model without restarting the session.
-	primary := s.cfg.primaryUpstream()
+	primary := s.primary()
+	// Which ids mean "the client did not pick anything"? Two things do: the
+	// current primary's own spelling, and the launch-time id. The launch id
+	// must be read as unpicked even after a switch, because Claude Code keeps
+	// sending it: /model only saves a default for new sessions, and ANTHROPIC_MODEL
+	// pins the running client. Treating it as a pick would let the launch model
+	// win over every switch and silently undo it.
+	launchSpellings := launchIDs(s.launchPrimary())
+	unpicked := areq.Model == "" || areq.Model == primary.Model || launchSpellings[areq.Model]
+
 	// An explicitly different model id (a /model switch) wins over everything,
-	// including the worker split. The primary's own id is not a switch: it is
-	// the default the client sends when nothing was picked, so it must fall
-	// through to the worker for background sub-agents below.
-	if u, ok := s.modelRoute[areq.Model]; ok && u != primary {
-		primary = u
-	} else if strings.HasPrefix(areq.Model, "claude-group-") {
+	// including the worker split.
+	//
+	// The route table is guarded: a concurrent `uz switch` rebinds entries
+	// while requests are in flight, and an unguarded map read there races the
+	// write (and can abort the process with "concurrent map read and map write").
+	routed, known := s.routeFor(areq.Model)
+	if launchSpellings[areq.Model] {
+		known = false
+	}
+	switch {
+	case known && routed != primary:
+		primary = routed
+	case strings.HasPrefix(areq.Model, "claude-group-"):
 		// A disabled group header (claude-group-*) is advertised at /v1/models
 		// purely as a section label and routes nowhere. If a client still sends
 		// one, fail loudly instead of silently serving the primary — a user who
@@ -592,11 +878,22 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		// arbitrary/other-client requests).
 		s.reject(w, 400, "invalid_request_error", fmt.Sprintf("model group %q is a section header, not a selectable model; run /model to pick one", areq.Model))
 		return
-	} else if (areq.Model == "" || areq.Model == primary.Model) && len(s.cfg.Fallbacks) == 0 && s.cfg.WorkerModel != "" && !hasInteractiveTools(areq.Tools) {
+	case areq.Model != "" && !known && !unpicked:
+		// Claude Code's /model picker accepts free text, so a pick it managed to
+		// save can name something no provider in this session's catalog serves
+		// (a typo, or a model only another provider offers). Binding the session
+		// to it would fail every subsequent turn and never self-heal, because
+		// the client keeps sending the same id. Bind it instead, and when that
+		// is impossible fall back to the current primary so the session stays
+		// usable.
+		if bound, err := s.SwitchModel(areq.Model); err == nil {
+			log.Printf("ultra-zen proxy: bound previously-unknown model %q to %s/%s", areq.Model, bound.Provider, bound.Model)
+			primary = bound
+		} else {
+			log.Printf("ultra-zen proxy: %q is not available to this session (%v); continuing on %s", areq.Model, err, primary.Model)
+		}
+	case unpicked && len(s.cfg.Fallbacks) == 0 && s.cfg.WorkerModel != "" && !hasInteractiveTools(areq.Tools):
 		// Background sub-agent with no explicit /model pick: run on the worker.
-		// Only a request naming the primary id (or nothing) is a candidate — any
-		// other explicit model id, even one not in the route map, is a deliberate
-		// /model choice and must not be overridden by the worker.
 		primary.Model = s.cfg.WorkerModel
 	}
 	oreq, err := areq.toOpenAI(primary.Model)
@@ -701,10 +998,27 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		// The serving route's pool index lets the stream relay park a route that
 		// answers with degenerate empty turns. poolIndexOf is -1 for a non-pool
 		// selectable/worker route; parking no-ops on -1.
-		s.streamResponse(w, r, resp, areq.Model, used.Kind, s.poolIndexOf(used))
+		//
+		// The model echoed to the client is the one that actually served the
+		// turn, not the id the client asked for: a pool rotation or a rebinding
+		// of an unknown pick means those two differ, and reporting the requested
+		// id would tell the user their pick was honored when it was not.
+		s.streamResponse(w, r, resp, servedModelID(used, areq.Model), used.Kind, s.poolIndexOf(used))
 		return
 	}
-	s.nonStreamResponse(w, resp, areq.Model, used.Kind)
+	s.nonStreamResponse(w, resp, servedModelID(used, areq.Model), used.Kind)
+}
+
+// servedModelID renders the id to echo back to the client for a turn served by
+// u. When the advertised catalog lists the serving provider/model pair, the
+// claude-prefixed advertised id (exactly what /model shows) is used so the
+// client's own model indicator stays truthful; otherwise the plain gateway id
+// the route used.
+func servedModelID(u Upstream, requested string) string {
+	if u.Provider == "" || u.Model == "" {
+		return requested
+	}
+	return ClaudeModelID(u.Provider, u.Model)
 }
 
 // routeChoice retains a route's stable pool index so concurrent requests can
@@ -1070,7 +1384,7 @@ func (s *Server) recordRetryServed(u Upstream, resp *http.Response) {
 // a route outside the pool (the legacy no-fallback primary, a worker model, an
 // index -1 selectable). promoteRoute/clearRouteCooldown no-op on -1.
 func (s *Server) poolIndexOf(u Upstream) int {
-	if !sameUpstream(u, s.cfg.primaryUpstream()) && len(s.cfg.Fallbacks) > 0 {
+	if !sameUpstream(u, s.primary()) && len(s.cfg.Fallbacks) > 0 {
 		for i, f := range s.cfg.Fallbacks {
 			if sameUpstream(u, f) {
 				return 1 + i
@@ -1078,7 +1392,7 @@ func (s *Server) poolIndexOf(u Upstream) int {
 		}
 		return -1
 	}
-	if sameUpstream(u, s.cfg.primaryUpstream()) {
+	if sameUpstream(u, s.primary()) {
 		return 0
 	}
 	return -1
@@ -1094,13 +1408,15 @@ func (s *Server) routeOrder(primary Upstream) []routeChoice {
 	// The pool is a fixed conceptual array: [cfg primary, fallback 0..n].
 	// Every route carries its canonical pool index so limit/exhaust marking
 	// stays aligned even when /model selects a fallback as this request's
-	// primary. exhaustedRoute is sized 1+len(Fallbacks) to match.
+	// primary. exhaustedRoute is sized 1+len(Fallbacks) to match. Slot 0 is the
+	// CURRENT primary (which a mid-session /model switch may have replaced).
 	type entry struct {
 		u     Upstream
 		index int
 	}
+	primaryUp := s.primary()
 	pool := make([]entry, 0, 1+len(s.cfg.Fallbacks))
-	pool = append(pool, entry{s.cfg.primaryUpstream(), 0})
+	pool = append(pool, entry{primaryUp, 0})
 	for i, f := range s.cfg.Fallbacks {
 		pool = append(pool, entry{f, 1 + i})
 	}
@@ -1115,7 +1431,7 @@ func (s *Server) routeOrder(primary Upstream) []routeChoice {
 	// previously marked exhausted (FreeUsageLimitError opened the provider
 	// circuit) or denied (403). Auto-rotation exhaustion governs only the
 	// automatic pool and must never override a deliberate user pick.
-	explicit := !sameUpstream(primary, s.cfg.primaryUpstream())
+	explicit := !sameUpstream(primary, s.primary())
 
 	// The request's primary (the /model-selected route when one is active)
 	// goes first, deduped against the pool so the same gateway isn't tried
@@ -1353,7 +1669,7 @@ func (s *Server) exhaustProviderRoutes(current Upstream) {
 		return
 	}
 	routes := make([]Upstream, 0, 1+len(s.cfg.Fallbacks))
-	routes = append(routes, s.cfg.primaryUpstream())
+	routes = append(routes, s.primary())
 	routes = append(routes, s.cfg.Fallbacks...)
 	s.poolMu.Lock()
 	defer s.poolMu.Unlock()
@@ -1422,7 +1738,7 @@ func (s *Server) waitOpenRouterSlot(ctx context.Context, baseURL string) error {
 	// pace file is unavailable; the shared file provides cross-process pacing.
 	s.gateMu.Lock()
 	defer s.gateMu.Unlock()
-	return waitAccountOpenRouterSlot(ctx, interval, s.cfg.APIKey)
+	return waitAccountOpenRouterSlot(ctx, interval, s.primary().APIKey)
 }
 
 func sleepContext(ctx context.Context, delay time.Duration) error {
