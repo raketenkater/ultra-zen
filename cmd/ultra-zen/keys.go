@@ -40,8 +40,8 @@ func validKeyProvider(name string) bool {
 	if name == "openrouter" || name == "opencode-go" {
 		return true
 	}
-	if name == "codex" {
-		return false // codex uses a URL, not a stored key
+	if name == "codex" || name == "codex-sub" {
+		return false // codex uses the CLI's login (or a URL), not a stored key
 	}
 	_, ok := models.FreeTierProviders[name]
 	return ok

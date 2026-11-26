@@ -1134,10 +1134,11 @@ func BaseForProvider(provider string) string {
 		return ModelScopeBase
 	case "saia":
 		return SAIABase
-	case "codex":
+	case "codex", "codex-sub":
 		// The auto-detected ChatGPT subscription backend (the only codex route
 		// the recheck poller can reach with the shared token; a user-specified
-		// local endpoint is not a constant base).
+		// local endpoint is not a constant base). "codex-sub" is accepted as the
+		// TUI's provider name for the same backend.
 		return CodexSubBase
 	default:
 		return ""

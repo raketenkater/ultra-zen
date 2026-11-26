@@ -76,7 +76,7 @@ func (s *Server) fetchProviderUsage(httpClient *http.Client, provider, key strin
 		if row := s.usage.getRowSnapshot(provider); row == nil {
 			s.usage.setRow(provider, &ProviderUsage{Name: provider, Kind: UsageRequests, Window: WindowMinute})
 		}
-	case "cerebras", "cohere", "huggingface", "codex":
+	case "cerebras", "cohere", "huggingface", "codex", "codex-sub":
 		s.usage.setRow(provider, &ProviderUsage{
 			Name:   provider,
 			Kind:   UsageUnknown,

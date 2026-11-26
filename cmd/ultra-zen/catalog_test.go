@@ -52,6 +52,7 @@ func TestBuildAdvertisedCatalog_OpenCodeGoPrimary(t *testing.T) {
 		"key-abc", "zenKey", "orKey",
 		nil,
 		"openai", "acc-1",
+		nil, "", "",
 	)
 
 	// Both models present exactly once, no duplicate "opencode-go" entries.
@@ -116,6 +117,7 @@ func TestBuildAdvertisedCatalog_BYOPrimary(t *testing.T) {
 		"key-saia", "zenKey", "orKey",
 		map[string]string{"modelscope": "key-ms"},
 		"responses", "acc-77",
+		nil, "", "",
 	)
 
 	if got := countProvider(infos, "saia"); got != 2 {
@@ -165,6 +167,7 @@ func TestBuildAdvertisedCatalog_KeyResolution(t *testing.T) {
 		"key-saia", "key-zen", "key-or",
 		nil,
 		"openai", "acc-1",
+		nil, "", "",
 	)
 
 	zenUp := findUpstream(t, selectable, "opencode-go", "zen-1")
@@ -203,6 +206,7 @@ func TestBuildAdvertisedCatalog_DedupByOOverlap(t *testing.T) {
 		"key-saia", "zenKey", "orKey",
 		map[string]string{"modelscope": "key-ms"},
 		"openai", "acc-1",
+		nil, "", "",
 	)
 
 	if got := countProvider(infos, "modelscope"); got != 1 {
@@ -244,6 +248,7 @@ func TestBuildAdvertisedCatalog_FreeMarkersSurviveMerge(t *testing.T) {
 		"key", "zenKey", "orKey",
 		map[string]string{"modelscope": "key-ms"},
 		"openai", "",
+		nil, "", "",
 	)
 
 	freeOf := func(provider, id string) *bool {
@@ -279,5 +284,109 @@ func TestBuildAdvertisedCatalog_FreeMarkersSurviveMerge(t *testing.T) {
 	}
 	if again := claude.WithFreeMarker(marked); again != marked {
 		t.Fatalf("free marker not idempotent: %q -> %q", marked, again)
+	}
+}
+
+// TestBuildAdvertisedCatalog_CodexSelectable pins the "codex can be selected
+// too" requirement: a session launched on another provider must still advertise
+// the ChatGPT subscription's models, and each one must be routable with the
+// Responses wire protocol + account header (without them a /model pick would be
+// posted to /chat/completions unauthenticated). The subscription is never a free
+// tier, so nothing here may carry Free=true.
+func TestBuildAdvertisedCatalog_CodexSelectable(t *testing.T) {
+	zen := models.Model{ID: "glm-5.2-free", Base: "https://zen.example", Free: true}
+	codexModel := models.Model{ID: "gpt-6.2-sol", Name: "GPT-6.2 Sol", Base: models.CodexSubBase, Free: false, ContextLength: 400000}
+
+	infos, selectable := buildAdvertisedCatalog(
+		"opencode-go", "glm-5.2-free",
+		[]models.Model{zen}, nil, nil,
+		nil, nil,
+		"zen-key", "zenKey", "orKey",
+		nil,
+		"", "",
+		[]models.Model{codexModel}, "codex-token", "acct-42",
+	)
+
+	if got := countProvider(infos, "codex"); got != 1 {
+		t.Fatalf("expected the codex model advertised, got %d rows", got)
+	}
+	for _, m := range infos {
+		if m.Provider == "codex" && m.Free {
+			t.Fatalf("codex model advertised as free: %+v", m)
+		}
+	}
+	up := findUpstream(t, selectable, "codex", "gpt-6.2-sol")
+	if up == nil {
+		t.Fatalf("expected a selectable codex upstream, got %+v", selectable)
+	}
+	if up.Kind != proxy.UpstreamResponses {
+		t.Errorf("codex upstream Kind = %q, want %q", up.Kind, proxy.UpstreamResponses)
+	}
+	if up.AccountID != "acct-42" {
+		t.Errorf("codex upstream AccountID = %q, want acct-42", up.AccountID)
+	}
+	if up.APIKey != "codex-token" {
+		t.Errorf("codex upstream APIKey = %q, want the subscription token", up.APIKey)
+	}
+	if up.BaseURL != models.CodexSubBase {
+		t.Errorf("codex upstream BaseURL = %q, want %q", up.BaseURL, models.CodexSubBase)
+	}
+}
+
+// TestBuildAdvertisedCatalog_CodexPrimaryNotDuplicated: when codex IS the
+// primary, the catalog comes in via primaryList (already carrying Kind/Account),
+// so the codex block must not add a second copy.
+func TestBuildAdvertisedCatalog_CodexPrimaryNotDuplicated(t *testing.T) {
+	codexModel := models.Model{ID: "gpt-6.2-sol", Base: models.CodexSubBase, Free: false}
+
+	infos, selectable := buildAdvertisedCatalog(
+		"codex", "gpt-6.2-sol",
+		[]models.Model{codexModel}, nil, nil,
+		nil, nil,
+		"tok", "zenKey", "orKey",
+		nil,
+		proxy.UpstreamResponses, "acct-1",
+		[]models.Model{codexModel}, "tok", "acct-1",
+	)
+
+	if got := countProvider(infos, "codex"); got != 1 {
+		t.Fatalf("codex primary duplicated: %d modelInfos", got)
+	}
+	if len(selectable) != 0 {
+		t.Fatalf("the selected codex model must stay on the primary route, got %+v", selectable)
+	}
+}
+
+// TestResetCodexGlobalsForProvider pins the fix for a stale-subscription launch:
+// `uz --provider codex` (or a TUI codex-sub pick) sets codexSub/codexAccountID,
+// but a later provider change (TUI row, pool promotion) must not inherit them.
+// Left set, the proxy would post to {OpenRouter|Zen base}/responses with the
+// Responses wire protocol and the ChatGPT-Account-ID header, and the session
+// dies on every turn while the launch banner looks normal.
+func TestResetCodexGlobalsForProvider(t *testing.T) {
+	cases := []struct {
+		provider string
+		wantSub  bool
+		wantAcct string
+	}{
+		{"codex", true, "acct-42"},
+		{"codex-sub", false, ""},
+		{"openrouter", false, ""},
+		{"opencode-go", false, ""},
+		{"groq", false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.provider, func(t *testing.T) {
+			// A prior codex detection left both globals populated.
+			codexSub = true
+			codexAccountID = "acct-42"
+			resetCodexGlobalsForProvider(tc.provider)
+			if codexSub != tc.wantSub {
+				t.Errorf("codexSub = %v, want %v", codexSub, tc.wantSub)
+			}
+			if codexAccountID != tc.wantAcct {
+				t.Errorf("codexAccountID = %q, want %q", codexAccountID, tc.wantAcct)
+			}
+		})
 	}
 }

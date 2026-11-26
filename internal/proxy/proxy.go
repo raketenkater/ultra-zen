@@ -109,34 +109,51 @@ type ModelInfo struct {
 // for long agent/tool-use responses.
 const maxOutputTokens = 65536
 
+// routePark is one upstream's temporary-failure state.
+type routePark struct {
+	// until is when the route may be tried again (zero = never parked).
+	until time.Time
+	// strikes counts consecutive temporary failures and drives the exponential
+	// cooldown ladder (5m -> 15m -> 60m, capped). Reset on a good 200.
+	strikes int
+	// window marks a park that came from a provider-stated reset window (e.g.
+	// codex's resets_in_seconds) rather than the ladder. A strike-ladder park
+	// must never SHORTEN such a park: one 5xx on a route sitting out a 5-hour
+	// quota window would otherwise cut the park to 5 minutes and resume burning
+	// the same quota (reproduced in TestParkSurvivesLadderShorterThanWindow).
+	window bool
+}
+
+// maxProviderParkWindow is the ceiling on a provider-stated park. Subscription
+// backends state real multi-hour windows (the ChatGPT/codex plan window is
+// 5 hours), so the ceiling must comfortably exceed one; it exists only so a
+// garbage timestamp (e.g. resets_at far in the future) cannot park a route for
+// weeks and make a recovered account look permanently dead.
+const maxProviderParkWindow = 24 * time.Hour
+
 // Server is the in-process Anthropic->OpenAI bridge.
 type Server struct {
-	cfg            Config
-	srv            *http.Server
-	baseURL        string // resolved address, e.g. http://127.0.0.1:38271
-	poolMu         sync.Mutex
-	activeRoute    int
-	exhaustedRoute []bool
-	// nextEligible is the per-route cooldown park (pool-indexed, zero = never
-	// parked). A temporary 429 / 5xx / transient availability 400 parks the
-	// route until the stored time so the next turn does not re-probe a
-	// freshly-failed route head-of-line forever; the park expires on its own
-	// and a success clears it. Transport errors only rotate the cursor (an
-	// unreachable endpoint may be our own egress failing, not the route's).
+	cfg         Config
+	srv         *http.Server
+	baseURL     string // resolved address, e.g. http://127.0.0.1:38271
+	poolMu      sync.Mutex
+	activeRoute int
+	// parks holds the temporary-failure state of each upstream, keyed by
+	// identifyUpstream (base+key+model) rather than by pool index. Index-keyed
+	// parking was wrong in two ways: pool slot 0 changes identity on a
+	// mid-session /model switch, so a new primary inherited the old one's park
+	// (and was never attempted); and a model selected from the full catalog that
+	// is not in the rotation pool has no index at all (index -1), so its 429
+	// window park silently no-opped and a subscription-quota route was re-probed
+	// at the head of every single turn. Guarded by poolMu.
+	parks map[string]*routePark
+	// exhausted remembers upstreams permanently retired for this session (access
+	// denial, or a spent free allocation), keyed by identifyUpstream for the same
+	// reason as parks — so it covers pool routes AND non-pool selectables alike.
 	// Guarded by poolMu.
-	nextEligible []time.Time
-	// strikes counts consecutive temporary failures per route (pool-indexed)
-	// and drives the exponential cooldown ladder (5m -> 15m -> 60m, capped).
-	// Reset on a good 200. Guarded by poolMu.
-	strikes []int
+	exhausted map[string]bool
 	// now is the clock seam for cooldown tests (nil in production = time.Now).
-	now func() time.Time
-	// deadSelectable remembers /model-selectable routes that are NOT in the
-	// rotation pool (full-catalog models) but were hard-denied (403/permanent)
-	// this session. They have no pool index, so exhaustedRoute can't mark them;
-	// this set stops routeOrder re-trying a dead selectable model first on every
-	// subsequent request that re-selects it. Guarded by poolMu.
-	deadSelectable map[string]bool
+	now            func() time.Time
 	gateMu         sync.Mutex
 	nextOpenRouter time.Time
 	// modelRoute maps every id Claude Code's /model command can hand us (both
@@ -171,6 +188,105 @@ type ModelSwitch struct {
 	Model     string    `json:"model"`     // the model actually bound
 	Provider  string    `json:"provider"`
 	At        time.Time `json:"at"`
+}
+
+// clockNow is the cooldown clock seam: s.now when set (tests), time.Now
+// otherwise.
+func (s *Server) clockNow() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// poolSlot returns the upstream currently occupying rotation-pool slot idx: slot
+// 0 is the CURRENT primary (which a mid-session /model switch may have
+// replaced), slot 1+i is fallback i. Slot identity is therefore not stable
+// across a switch, which is precisely why park/exhaust state is keyed by
+// upstream identity and never by slot number.
+func (s *Server) poolSlot(idx int) (Upstream, bool) {
+	switch {
+	case idx == 0:
+		return s.primary(), true
+	case idx >= 1 && idx <= len(s.cfg.Fallbacks):
+		return s.cfg.Fallbacks[idx-1], true
+	}
+	return Upstream{}, false
+}
+
+// parkUntilLocked returns when the upstream named by key may be retried, or the
+// zero time when it is currently eligible. Callers must hold poolMu.
+func (s *Server) parkUntilLocked(key string) time.Time {
+	p := s.parks[key]
+	if p == nil || p.until.IsZero() || !s.clockNow().Before(p.until) {
+		return time.Time{}
+	}
+	return p.until
+}
+
+// routeParkFor returns the park record for key, creating it on first use.
+// Callers must hold poolMu.
+func (s *Server) routeParkFor(key string) *routePark {
+	p := s.parks[key]
+	if p == nil {
+		p = &routePark{}
+		s.parks[key] = p
+	}
+	return p
+}
+
+// routeBlocked reports whether an upstream must be skipped on the given retry
+// round: permanently retired this session, inside a provider-stated window
+// park, or — on round 0 only — inside a ladder cooldown set by an earlier
+// turn. Parks set by earlier rounds of the SAME request do not block a retry
+// (a 429's 5-minute cooldown exists to shield the next turn, not to kill the
+// in-turn retry), but a provider window does: the account cannot serve until
+// the stated reset, so re-probing is pure waste.
+func (s *Server) routeBlocked(u Upstream, round int) bool {
+	key := identifyUpstream(u)
+	s.poolMu.Lock()
+	defer s.poolMu.Unlock()
+	if s.exhausted[key] {
+		return true
+	}
+	if s.windowParkedLocked(key) {
+		return true
+	}
+	if round > 0 {
+		return false
+	}
+	return !s.parkUntilLocked(key).IsZero()
+}
+
+// routeEligibleLocked reports whether the upstream in pool slot idx may be
+// attempted now on the given retry round. Callers must hold poolMu. An expired
+// park is always eligible. A provider-stated window park blocks every round; a
+// ladder cooldown blocks round 0 (the next turn) but not a later round of the
+// same request. Permanent exhaustion blocks every round.
+func (s *Server) routeEligibleLocked(idx int, round int) bool {
+	u, ok := s.poolSlot(idx)
+	if !ok {
+		return false
+	}
+	key := identifyUpstream(u)
+	if s.exhausted[key] || s.windowParkedLocked(key) {
+		return false
+	}
+	if round > 0 {
+		return true
+	}
+	return s.parkUntilLocked(key).IsZero()
+}
+
+// windowParkedLocked reports whether key is inside a provider-stated window
+// park (a subscription quota window such as the codex plan's 5 hours). These
+// parks mean "this account cannot serve again until the stated reset", so a
+// same-request retry round must not bypass them — unlike a ladder cooldown,
+// which only exists to keep the NEXT turn off a route that just failed.
+// Callers must hold poolMu.
+func (s *Server) windowParkedLocked(key string) bool {
+	p := s.parks[key]
+	return p != nil && p.window && !p.until.IsZero() && s.clockNow().Before(p.until)
 }
 
 // primary returns the current primary upstream under the config lock, so a
@@ -231,10 +347,8 @@ func New(cfg Config) *Server {
 	}
 	s := &Server{
 		cfg:            cfg,
-		exhaustedRoute: make([]bool, 1+len(cfg.Fallbacks)),
-		nextEligible:   make([]time.Time, 1+len(cfg.Fallbacks)),
-		strikes:        make([]int, 1+len(cfg.Fallbacks)),
-		deadSelectable: make(map[string]bool),
+		parks:          make(map[string]*routePark),
+		exhausted:      make(map[string]bool),
 		modelRoute:     buildModelRoute(cfg),
 		launchUpstream: cfg.primaryUpstream(),
 		usage:          newUsageTracker(),
@@ -894,7 +1008,18 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	case unpicked && len(s.cfg.Fallbacks) == 0 && s.cfg.WorkerModel != "" && !hasInteractiveTools(areq.Tools):
 		// Background sub-agent with no explicit /model pick: run on the worker.
-		primary.Model = s.cfg.WorkerModel
+		// The worker id was resolved against the launch catalog, but a
+		// mid-session /model switch can move the primary to a DIFFERENT
+		// provider/gateway: sending the worker's id to that gateway produces a
+		// hard 400 (unknown model) on every background request. When the worker
+		// id is a registered route, take its whole upstream (base, key, kind);
+		// otherwise keep the primary's endpoint and only swap the model id, the
+		// legacy same-gateway behaviour.
+		if worker, ok := s.routeFor(s.cfg.WorkerModel); ok {
+			primary = worker
+		} else {
+			primary.Model = s.cfg.WorkerModel
+		}
 	}
 	oreq, err := areq.toOpenAI(primary.Model)
 	if err != nil {
@@ -975,35 +1100,39 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 					log.Printf("ultra-zen proxy: retry (halved) also failed (%d): %s | request: %s", resp3.StatusCode, truncate(string(ub3), 200), truncate(string(payload3), 500))
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(resp3.StatusCode)
-					w.Write(ub3)
+					w.Write(anthropicErrorBody(resp3.StatusCode, ub3))
 					return
 				}
 			} else {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(resp2.StatusCode)
-				w.Write(ub2)
+				w.Write(anthropicErrorBody(resp2.StatusCode, ub2))
 				return
 			}
 		}
 	} else if resp.StatusCode != http.StatusOK {
 		ub, _ := io.ReadAll(resp.Body)
 		log.Printf("ultra-zen proxy: upstream %d: %s | request: %s", resp.StatusCode, truncate(string(ub), 200), truncate(string(payload), 500))
+		// Rewrite a non-Anthropic error shape (the codex backend's
+		// {"type":"usage_limit_reached",...}, FastAPI's {"detail":...}) into the
+		// envelope Claude Code classifies; an Anthropic body passes through
+		// byte-identical.
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
-		w.Write(ub)
+		w.Write(anthropicErrorBody(resp.StatusCode, ub))
 		return
 	}
 
 	if areq.Stream {
-		// The serving route's pool index lets the stream relay park a route that
-		// answers with degenerate empty turns. poolIndexOf is -1 for a non-pool
-		// selectable/worker route; parking no-ops on -1.
+		// The serving upstream (not just its pool index) lets the stream relay
+		// park a route that answers with degenerate empty turns — park state is
+		// keyed by upstream identity, so non-pool routes park correctly too.
 		//
 		// The model echoed to the client is the one that actually served the
 		// turn, not the id the client asked for: a pool rotation or a rebinding
 		// of an unknown pick means those two differ, and reporting the requested
 		// id would tell the user their pick was honored when it was not.
-		s.streamResponse(w, r, resp, servedModelID(used, areq.Model), used.Kind, s.poolIndexOf(used))
+		s.streamResponse(w, r, resp, servedModelID(used, areq.Model), used.Kind, used)
 		return
 	}
 	s.nonStreamResponse(w, resp, servedModelID(used, areq.Model), used.Kind)
@@ -1061,7 +1190,13 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 	var lastCallErr error
 
 	for round := 0; round <= retries; round++ {
-		routes := s.routeOrder(primary)
+		// Round 0 honours parks set by earlier turns (a cooling-down route must
+		// not be re-probed head-of-line). Later rounds of THIS request ignore
+		// temporary parks set by earlier rounds of the same request: a 429's
+		// cooldown exists to shield the NEXT turn, not to kill the in-turn retry
+		// that TestTemporary429Retries exercises. Permanent exhaustion still
+		// applies on every round.
+		routes := s.routeOrder(primary, round)
 		if len(routes) == 0 {
 			break
 		}
@@ -1080,7 +1215,7 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 			if err := ctx.Err(); err != nil {
 				return nil, nil, Upstream{}, err
 			}
-			if !choice.explicit && s.routeExhausted(choice.index) {
+			if !choice.explicit && s.routeBlocked(choice.Upstream, round) {
 				continue
 			}
 			if err := s.waitOpenRouterSlot(ctx, choice.BaseURL); err != nil {
@@ -1115,7 +1250,7 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 				// Soft-skip to the next pool route instead of surfacing a 502
 				// straight to Claude Code; if every route is down the outer loop
 				// retries with backoff and the last error is returned.
-				s.limitRoute(choice.index, false)
+				s.limitRoute(choice.Upstream, false)
 				lastPayload, lastBody, lastResp, lastUsed, lastRequest = p, nil, nil, choice.Upstream, routeReq
 				lastCallErr = callErr
 				temporary = true
@@ -1137,7 +1272,7 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 				prefix := make([]byte, 64*1024)
 				n, _ := io.ReadFull(candidate.Body, prefix)
 				prefix = prefix[:n]
-				candidate.Body = io.NopCloser(io.MultiReader(bytes.NewReader(prefix), candidate.Body))
+				candidate.Body = rewindPeeked(candidate.Body, prefix)
 				switch classifyUpstreamBody(prefix) {
 				case bodyError:
 					if isFreeUsageLimit(prefix) {
@@ -1148,7 +1283,7 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 							s.cfg.OnUnavailable(choice.Upstream)
 						}
 					} else {
-						s.limitRoute(choice.index, false)
+						s.limitRoute(choice.Upstream, false)
 					}
 					log.Printf("ultra-zen proxy: upstream error body on %s: %s; rotating", choice.Model, truncate(string(prefix), 200))
 					lastPayload, lastBody, lastResp, lastUsed = p, prefix, candidate, choice.Upstream
@@ -1161,7 +1296,7 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 					// the exact same model and Claude session work again. Rotate for this
 					// request but retry the selected route on the next turn. Explicit
 					// access denials and exhausted allocations remain permanent below.
-					s.limitRoute(choice.index, false)
+					s.limitRoute(choice.Upstream, false)
 					log.Printf("ultra-zen proxy: empty completion from %s; temporarily rotating (%s)", choice.Model, truncate(string(prefix), 200))
 					candidate.Body.Close()
 					continue
@@ -1195,8 +1330,8 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 				body, _ := io.ReadAll(candidate.Body)
 				candidate.Body.Close()
 				candidate.Body = io.NopCloser(bytes.NewReader(body))
-				s.limitRoute(choice.index, false)
-				s.parkRoute(choice.index)
+				s.limitRoute(choice.Upstream, false)
+				s.parkRoute(choice.Upstream)
 				temporary = true
 				lastPayload, lastBody, lastResp, lastUsed = p, body, candidate, choice.Upstream
 				log.Printf("ultra-zen proxy: upstream %d (endpoint unavailable) on %s: %s; rotating", candidate.StatusCode, choice.Model, truncate(string(body), 200))
@@ -1218,8 +1353,8 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 				candidate.Body.Close()
 				candidate.Body = io.NopCloser(bytes.NewReader(body))
 				if isTransientUpstreamFailure(body) {
-					s.limitRoute(choice.index, false)
-					s.parkRoute(choice.index)
+					s.limitRoute(choice.Upstream, false)
+					s.parkRoute(choice.Upstream)
 					temporary = true
 					lastPayload, lastBody, lastResp, lastUsed = p, body, candidate, choice.Upstream
 					log.Printf("ultra-zen proxy: transient availability 400 on %s: %s; rotating", choice.Model, truncate(string(body), 200))
@@ -1237,7 +1372,7 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 				// is exactly StatusCode==200 && bodyOK.
 				if servedOK {
 					s.promoteRoute(choice.index)
-					s.clearRouteCooldown(choice.index)
+					s.clearRouteCooldown(choice.Upstream)
 					// Success: clear any prior exhaustion so a provider that came
 					// back online stops showing as "hit". The served-request counter
 					// and the :free quota tally below only track real completions — a
@@ -1275,7 +1410,12 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 			candidate.Body.Close()
 			candidate.Body = io.NopCloser(bytes.NewReader(body))
 			accountExhausted := isOpenRouterDailyLimit(body)
-			providerExhausted := accountExhausted || isFreeUsageLimit(body)
+			// A provider-stated reset window (codex's usage_limit_reached with
+			// resets_in_seconds) is a subscription quota WINDOW that resets, not a
+			// spent allocation: it must park the route temporarily, never open the
+			// permanent provider circuit.
+			statedWindow := parseRateLimitReset(body)
+			providerExhausted := (accountExhausted || isFreeUsageLimit(body)) && statedWindow <= 0
 			sawThrottle = true
 			if providerExhausted {
 				s.exhaustProviderRoutes(choice.Upstream)
@@ -1284,11 +1424,18 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 				// on the next good 200 (setExhausted(...,false)).
 				s.usage.setExhausted(choice.Upstream.Provider, true)
 			} else {
-				s.limitRoute(choice.index, false)
+				s.limitRoute(choice.Upstream, false)
 				// A temporary 429 parks the route for a cooldown window so the
 				// next turn starts elsewhere instead of re-probing the throttled
 				// route first every few seconds (the glm-5.2:free 131-hits bug).
-				s.parkRoute(choice.index)
+				// When the provider states its own reset window in the body, park
+				// for that instead — the fixed ladder re-probes a long quota window
+				// every few minutes and burns more of the same quota.
+				if statedWindow > 0 {
+					s.parkRouteForWindow(choice.Upstream, statedWindow)
+				} else {
+					s.parkRoute(choice.Upstream)
+				}
 			}
 			// Capture any rate-limit response headers for the provider so the
 			// statusline can show remaining-request counts even for providers
@@ -1297,7 +1444,12 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 			if !providerExhausted {
 				temporary = true
 			}
+			// The body may state the window when the Retry-After header is absent
+			// (the codex backend's resets_in_seconds).
 			lastRetryAfter = parseRetryAfter(candidate.Header.Get("Retry-After"))
+			if lastRetryAfter <= 0 {
+				lastRetryAfter = statedWindow
+			}
 			lastPayload, lastBody, lastResp, lastUsed, lastRequest = p, body, candidate, choice.Upstream, routeReq
 			kind := "temporary rate limit"
 			if accountExhausted {
@@ -1334,7 +1486,7 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 	}
 
 	if lastResp != nil {
-		lastResp.Body = io.NopCloser(bytes.NewReader(lastBody))
+		lastResp.Body = rewindPeeked(io.NopCloser(bytes.NewReader(nil)), lastBody)
 	}
 	if lastRequest != nil {
 		*oreq = *lastRequest
@@ -1364,15 +1516,14 @@ func (s *Server) recordRetryServed(u Upstream, resp *http.Response) {
 	prefix := make([]byte, 64*1024)
 	n, _ := io.ReadFull(resp.Body, prefix)
 	prefix = prefix[:n]
-	resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(prefix), resp.Body))
+	resp.Body = rewindPeeked(resp.Body, prefix)
 	if classifyUpstreamBody(prefix) != bodyOK {
 		return
 	}
 	// Aligned with the main loop's success branch: a proven-good 200 promotes
 	// the route, clears any cooldown, and books the usage.
-	idx := s.poolIndexOf(u)
-	s.promoteRoute(idx)
-	s.clearRouteCooldown(idx)
+	s.promoteRoute(s.poolIndexOf(u))
+	s.clearRouteCooldown(u)
 	s.usage.recordRequest(u.Provider)
 	s.usage.setExhausted(u.Provider, false)
 	if u.Provider == "openrouter" && models.OpenRouterFreeModel(u.Model) {
@@ -1400,16 +1551,30 @@ func (s *Server) poolIndexOf(u Upstream) int {
 
 // routeOrder returns every non-exhausted pool route, starting at the most
 // recently successful one. Without a pool it returns the request's primary
-// route (which may be the legacy worker model).
-func (s *Server) routeOrder(primary Upstream) []routeChoice {
+// route (which may be the legacy worker model). round is the retry round of
+// the current request: round 0 honours temporary parks from earlier turns,
+// later rounds ignore parks set by earlier rounds of the same request (but
+// never permanent exhaustion).
+func (s *Server) routeOrder(primary Upstream, round int) []routeChoice {
 	if len(s.cfg.Fallbacks) == 0 {
+		// No pool to rotate to: still honour the identity-keyed park/exhaust
+		// state so a window-parked single route is not re-probed head-of-line
+		// on every turn. The caller reads an empty order as "cooling down"
+		// (coolDownAwait) or "exhausted". On retry rounds of the same request
+		// a temporary park set by an earlier round must not empty the order.
+		s.poolMu.Lock()
+		defer s.poolMu.Unlock()
+		key := identifyUpstream(primary)
+		if s.exhausted[key] || s.windowParkedLocked(key) || (round == 0 && !s.parkUntilLocked(key).IsZero()) {
+			return nil
+		}
 		return []routeChoice{{Upstream: primary, index: -1}}
 	}
 	// The pool is a fixed conceptual array: [cfg primary, fallback 0..n].
-	// Every route carries its canonical pool index so limit/exhaust marking
-	// stays aligned even when /model selects a fallback as this request's
-	// primary. exhaustedRoute is sized 1+len(Fallbacks) to match. Slot 0 is the
-	// CURRENT primary (which a mid-session /model switch may have replaced).
+	// Every route carries its canonical pool index so the rotation cursor stays
+	// aligned even when /model selects a fallback as this request's primary.
+	// Route STATE (parks/exhausted/dead) is keyed by upstream identity, never by
+	// slot: slot 0 is the CURRENT primary, which a /model switch may replace.
 	type entry struct {
 		u     Upstream
 		index int
@@ -1425,7 +1590,9 @@ func (s *Server) routeOrder(primary Upstream) []routeChoice {
 	defer s.poolMu.Unlock()
 
 	out := make([]routeChoice, 0, len(pool))
-	seen := make(map[int]bool, len(pool))
+	// Dedupe by upstream identity (base+key+model), not by pool slot, so two
+	// routes never collapse or duplicate just because slot numbers shifted.
+	seenUpstreams := make(map[string]bool, len(pool))
 	// An explicit /model selection (primary != the configured launch model) is
 	// authoritative and must be attempted first, even if its pool route was
 	// previously marked exhausted (FreeUsageLimitError opened the provider
@@ -1440,59 +1607,52 @@ func (s *Server) routeOrder(primary Upstream) []routeChoice {
 	for _, e := range pool {
 		if sameUpstream(e.u, primary) {
 			primIdx = e.index
+			seenUpstreams[identifyUpstream(e.u)] = true
 			break
 		}
 	}
 	if explicit {
 		if primIdx >= 0 {
-			// Attempt the explicit pool route FIRST even if
-			// exhaustedRoute[primIdx] is true — the user deliberately picked it.
+			// Attempt the explicit pool route FIRST even if that upstream is
+			// marked exhausted — the user deliberately picked it.
 			out = append(out, routeChoice{Upstream: primary, index: primIdx, explicit: true})
-			seen[primIdx] = true
+			seenUpstreams[identifyUpstream(pool[primIdx].u)] = true
 		} else {
 			// A full-catalog model outside the pool: attempt once, bypassing
-			// selectableDead. index -1 is safe: limitRoute/promoteRoute no-op on
-			// negatives and routeExhausted(-1) is false, so it is tried once and
-			// then the pool rotates.
+			// the dead/park sets. index -1 is safe: limitRoute/promoteRoute no-op
+			// on negatives and the identity-keyed park state applies to it
+			// directly, so it is tried once and then the pool rotates.
 			out = append(out, routeChoice{Upstream: primary, index: -1, explicit: true})
+			seenUpstreams[identifyUpstream(primary)] = true
 		}
 	} else {
-		if primIdx >= 0 && s.routeEligibleLocked(primIdx) {
+		if primIdx >= 0 && s.routeEligibleLocked(primIdx, round) {
 			out = append(out, routeChoice{Upstream: primary, index: primIdx})
-			seen[primIdx] = true
+			seenUpstreams[identifyUpstream(pool[primIdx].u)] = true
 		} else if primIdx < 0 {
 			// The /model-selected route is a full-catalog model that is NOT in the
 			// rotation pool (its provider was loaded for advertising but the pool was
 			// capped). Attempt it first anyway — index -1 is safe: limitRoute and
-			// promoteRoute no-op on negatives and routeExhausted(-1) is false, so it
-			// is tried once and then the pool rotates. A route permanently retired
-			// this session (retireRoute) is skipped so it is not re-tried first on
-			// every request.
+			// promoteRoute no-op on negatives and the identity-keyed park state
+			// applies directly. A route permanently retired this session
+			// (retireRoute) is skipped so it is not re-tried first on every request.
 			if !s.selectableDead(primary) {
 				out = append(out, routeChoice{Upstream: primary, index: -1})
+				seenUpstreams[identifyUpstream(primary)] = true
 			}
 		}
 	}
 	for offset := 0; offset < len(pool); offset++ {
 		idx := (s.activeRoute + offset) % len(pool)
-		if seen[idx] {
+		if seenUpstreams[identifyUpstream(pool[idx].u)] {
 			continue
 		}
-		if s.routeEligibleLocked(idx) {
+		if s.routeEligibleLocked(idx, round) {
 			out = append(out, routeChoice{Upstream: pool[idx].u, index: idx})
+			seenUpstreams[identifyUpstream(pool[idx].u)] = true
 		}
 	}
 	return out
-}
-
-// routeEligibleLocked reports whether a pool route may be attempted now: not
-// permanently exhausted and not inside a temporary-failure cooldown park.
-// Callers must hold poolMu.
-func (s *Server) routeEligibleLocked(index int) bool {
-	if s.exhaustedRoute[index] {
-		return false
-	}
-	return !s.clockNow().Before(s.nextEligible[index])
 }
 
 // sameUpstream reports whether two upstreams point at the same model on the
@@ -1501,36 +1661,86 @@ func sameUpstream(a, b Upstream) bool {
 	return a.Model == b.Model && a.BaseURL == b.BaseURL && a.APIKey == b.APIKey
 }
 
-func (s *Server) limitRoute(index int, permanent bool) {
-	if index < 0 {
-		return
-	}
+// identifyUpstream is the canonical identity key for all per-route state
+// (parks, exhausted, deadSelectable): base URL + API key + model. Pool slot 0
+// changes identity on a mid-session /model switch and a non-pool selectable
+// has no slot at all, so slot numbers must never key route state.
+func identifyUpstream(u Upstream) string {
+	return u.BaseURL + "\x00" + u.APIKey + "\x00" + u.Model
+}
+
+// limitRoute advances the rotation cursor off a route that just failed, and
+// marks the upstream permanently exhausted when permanent is set. Route STATE is
+// keyed by upstream identity; the cursor is a plain pool offset, so it only
+// advances while there is more than one slot.
+func (s *Server) limitRoute(u Upstream, permanent bool) {
 	s.poolMu.Lock()
 	defer s.poolMu.Unlock()
 	if permanent {
-		s.exhaustedRoute[index] = true
+		s.exhausted[identifyUpstream(u)] = true
 	}
-	for offset := 1; offset <= len(s.exhaustedRoute); offset++ {
-		next := (index + offset) % len(s.exhaustedRoute)
-		if !s.exhaustedRoute[next] {
+	poolLen := 1 + len(s.cfg.Fallbacks)
+	for offset := 1; offset <= poolLen; offset++ {
+		next := (s.activeRoute + offset) % poolLen
+		if !s.poolSlotExhaustedLocked(next) {
 			s.activeRoute = next
 			return
 		}
 	}
 }
 
-// parkRoute puts a route on a temporary-failure cooldown: one more strike
+// poolSlotExhaustedLocked reports whether the upstream currently occupying pool
+// slot idx is permanently exhausted. Callers must hold poolMu.
+func (s *Server) poolSlotExhaustedLocked(idx int) bool {
+	u, ok := s.poolSlot(idx)
+	if !ok {
+		return false
+	}
+	return s.exhausted[identifyUpstream(u)]
+}
+
+// parkRoute puts an upstream on a temporary-failure cooldown: one more strike
 // extends the park, following the repeat-offense ladder below. This is what
 // stops a 429/5xx/transient-400 route from being re-probed head-of-line on
-// every turn forever (the glm-5.2:free 131-hits bug).
-func (s *Server) parkRoute(index int) {
-	if index < 0 || index >= len(s.nextEligible) {
+// every turn forever (the glm-5.2:free 131-hits bug). A provider-stated window
+// park already in force is never shortened by the ladder.
+func (s *Server) parkRoute(u Upstream) {
+	s.poolMu.Lock()
+	defer s.poolMu.Unlock()
+	p := s.routeParkFor(identifyUpstream(u))
+	p.strikes++
+	ladder := s.clockNow().Add(routeCooldownTTL(p.strikes))
+	if p.window {
+		// Already parked for a provider window: only extend, never cut short.
+		if ladder.After(p.until) {
+			p.until = ladder
+		}
 		return
+	}
+	p.until = ladder
+}
+
+// parkRouteForWindow parks an upstream for a window the provider itself stated
+// (e.g. the codex backend's "resets_in_seconds"). The fixed cooldown ladder is
+// wrong for these: a 5-hour subscription window is not helped by a 5-minute
+// park, and re-probing every 5-15 minutes just burns more of the same quota.
+// The window is capped at maxProviderParkWindow so a nonsense value cannot park
+// a route forever. A later strike-ladder park never shortens it, and a longer
+// statement replaces an earlier shorter one.
+func (s *Server) parkRouteForWindow(u Upstream, window time.Duration) {
+	if window <= 0 {
+		return
+	}
+	if window > maxProviderParkWindow {
+		window = maxProviderParkWindow
 	}
 	s.poolMu.Lock()
 	defer s.poolMu.Unlock()
-	s.strikes[index]++
-	s.nextEligible[index] = s.clockNow().Add(routeCooldownTTL(s.strikes[index]))
+	p := s.routeParkFor(identifyUpstream(u))
+	p.window = true
+	if until := s.clockNow().Add(window); until.After(p.until) {
+		p.until = until
+	}
 }
 
 // routeCooldownTTL is the repeat-offense ladder: the 1st temporary failure
@@ -1548,43 +1758,35 @@ func routeCooldownTTL(offenses int) time.Duration {
 	}
 }
 
-// clearRouteCooldown forgets a route's temporary-failure history (strikes and
-// park). Called from promoteRoute on a good 200: the route proved healthy, so
-// a future failure must start a fresh 5-minute park, not an escalated one.
-func (s *Server) clearRouteCooldown(index int) {
-	if index < 0 || index >= len(s.strikes) {
-		return
-	}
+// clearRouteCooldown forgets an upstream's temporary-failure history (strikes
+// and park). Called on a good 200: the route proved healthy, so a future failure
+// must start a fresh 5-minute park, not an escalated one.
+func (s *Server) clearRouteCooldown(u Upstream) {
 	s.poolMu.Lock()
 	defer s.poolMu.Unlock()
-	s.strikes[index] = 0
-	s.nextEligible[index] = time.Time{}
+	delete(s.parks, identifyUpstream(u))
 }
 
-// clockNow is the cooldown clock seam: s.now when set (tests), time.Now
-// otherwise.
-func (s *Server) clockNow() time.Time {
-	if s.now != nil {
-		return s.now()
-	}
-	return time.Now()
-}
-
-// coolDownAwait reports whether at least one pool route is currently inside a
-// temporary cooldown park (nextEligible in the future), and the soonest such
-// park's expiry. When every route is ineligible and nothing responded, this
-// distinguishes an all-parked (cooling-down) pool from an all-permanently-
-// exhausted one, so handleMessages can emit an honest "retry in a few minutes"
-// instead of the misleading "every free model is exhausted". A paused clock or
-// an empty/failed park leaves parked=false.
+// coolDownAwait reports whether at least one ROTATION-POOL upstream is inside a
+// temporary cooldown park, and the soonest such expiry. When every route is
+// ineligible and nothing responded, this distinguishes an all-parked
+// (cooling-down) pool from an all-permanently-exhausted one, so handleMessages
+// can emit an honest "retry in a few minutes" instead of the misleading "every
+// free model is exhausted". Pools are the only thing auto-rotation can wait on:
+// a parked route outside the pool is simply not in this request's route order.
 func (s *Server) coolDownAwait() (parked bool, soonest time.Time) {
 	s.poolMu.Lock()
 	defer s.poolMu.Unlock()
 	now := s.clockNow()
-	for i := range s.nextEligible {
-		if now.Before(s.nextEligible[i]) {
-			if soonest.IsZero() || s.nextEligible[i].Before(soonest) {
-				soonest = s.nextEligible[i]
+	poolLen := 1 + len(s.cfg.Fallbacks)
+	for idx := 0; idx < poolLen; idx++ {
+		u, ok := s.poolSlot(idx)
+		if !ok {
+			continue
+		}
+		if until := s.parkUntilLocked(identifyUpstream(u)); !until.IsZero() && now.Before(until) {
+			if soonest.IsZero() || until.Before(soonest) {
+				soonest = until
 			}
 		}
 	}
@@ -1606,58 +1808,17 @@ func cooldownMinutes(wait time.Duration) int {
 	return mins
 }
 
-func (s *Server) routeExhausted(index int) bool {
-	if index < 0 || index >= len(s.exhaustedRoute) {
-		return false
-	}
-	s.poolMu.Lock()
-	defer s.poolMu.Unlock()
-	if s.exhaustedRoute[index] {
-		return true
-	}
-	// Permanent retirement (403 denial / FreeUsageLimitError) stays as before.
-	// Additionally a route parked in a temporary-failure cooldown reads as not
-	// eligible until the park expires on its own — routeExhausted is now
-	// time-aware (fix #4/#7).
-	if index < len(s.nextEligible) && s.clockNow().Before(s.nextEligible[index]) {
-		return true
-	}
-	return false
-}
-
-// retireRoute permanently retires a failed route. Pool routes (index >= 0) are
-// marked in exhaustedRoute as usual; a selectable route that is NOT in the
-// rotation pool (index -1) has no pool slot, so it is recorded in
-// deadSelectable so routeOrder stops re-trying it first this session.
+// retireRoute permanently retires a failed route. The retirement is keyed by
+// upstream identity, so it lands correctly for pool routes AND for a non-pool
+// selectable (index -1), which has no slot to mark.
 func (s *Server) retireRoute(choice routeChoice) {
-	s.limitRoute(choice.index, true)
-	if choice.index < 0 {
-		s.markSelectableDead(choice.Upstream)
-	}
+	s.limitRoute(choice.Upstream, true)
 }
 
-// selectableDead reports whether a non-pool selectable route was permanently
-// retired this session. Callers must hold poolMu (routeOrder already does).
+// selectableDead reports whether a route was permanently retired this session.
+// Callers must hold poolMu (routeOrder already does).
 func (s *Server) selectableDead(u Upstream) bool {
-	return s.deadSelectable[selectableDeadKey(u)]
-}
-
-// markSelectableDead records a non-pool selectable route as permanently dead
-// for this session.
-func (s *Server) markSelectableDead(u Upstream) {
-	s.poolMu.Lock()
-	defer s.poolMu.Unlock()
-	s.deadSelectable[selectableDeadKey(u)] = true
-}
-
-// selectableDeadKey uniquely identifies one selectable upstream for the dead
-// set. baseURL+model is sufficient because the proxy routes a given model id to
-// exactly one selectable upstream per base; including base guards against two
-// providers sharing a model id. APIKey is included too so the key matches
-// sameUpstream's equality (two routes sharing base+model but distinct keys stay
-// independent).
-func selectableDeadKey(u Upstream) string {
-	return u.BaseURL + "\x00" + u.APIKey + "\x00" + u.Model
+	return s.exhausted[identifyUpstream(u)]
 }
 
 // exhaustProviderRoutes opens the circuit for every route on the exhausted
@@ -1673,11 +1834,11 @@ func (s *Server) exhaustProviderRoutes(current Upstream) {
 	routes = append(routes, s.cfg.Fallbacks...)
 	s.poolMu.Lock()
 	defer s.poolMu.Unlock()
-	for i, route := range routes {
+	for _, route := range routes {
 		if providerFamily(route) == providerFamily(current) &&
 			siteOf(route) == siteOf(current) &&
 			route.APIKey == current.APIKey {
-			s.exhaustedRoute[i] = true
+			s.exhausted[identifyUpstream(route)] = true
 		}
 	}
 }
@@ -1757,6 +1918,13 @@ func sleepContext(ctx context.Context, delay time.Duration) error {
 
 func isFreeUsageLimit(body []byte) bool {
 	msg := strings.ToLower(string(body))
+	// NOTE: the ChatGPT/codex backend's {"type":"usage_limit_reached",...} is
+	// deliberately NOT matched here. It is a subscription quota WINDOW that
+	// resets (resets_in_seconds), not a spent free allocation: matching it would
+	// exhaust the provider for the rest of the session, so a 5-hour window would
+	// permanently hide the account's models with no way back. The 429 branch
+	// parks such a route for the window the body states instead
+	// (parseRateLimitReset), so it is treated as temporary and returns on its own.
 	return strings.Contains(msg, "freeusagelimiterror") ||
 		strings.Contains(msg, "free usage limit") ||
 		strings.Contains(msg, "free allocation") ||
@@ -1995,6 +2163,184 @@ func parseRetryAfter(value string) time.Duration {
 	return 0
 }
 
+// rateLimitWindow is the reset information a 429 body may carry. Fields are
+// raw so ONE malformed field (e.g. resets_at as an ISO string) cannot discard
+// the whole parse and lose a perfectly good resets_in_seconds sitting next to
+// it — encoding/json rejects the entire document on a single type mismatch.
+type rateLimitWindow struct {
+	ResetsInSeconds   json.RawMessage `json:"resets_in_seconds"`
+	ResetsAt          json.RawMessage `json:"resets_at"`
+	ResetAfterSeconds json.RawMessage `json:"reset_after_seconds"`
+}
+
+// asSeconds parses a raw field as a positive number of seconds, tolerating a
+// quoted number ("11881") that some providers send.
+func asSeconds(raw json.RawMessage) (float64, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, false
+	}
+	var f float64
+	if err := json.Unmarshal(raw, &f); err == nil {
+		return f, f > 0
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if v, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
+			return v, v > 0
+		}
+	}
+	return 0, false
+}
+
+// asUnixSeconds parses a raw timestamp field as a unix time in seconds. Some
+// providers send milliseconds; a value that large as seconds lands absurdly far
+// in the future (year ~60000), so it is reinterpreted as millis. A quoted ISO
+// 8601 string is parsed as a wall-clock time too.
+func asUnixSeconds(raw json.RawMessage) (int64, bool) {
+	if v, ok := asSeconds(raw); ok {
+		const millisCutoff = 1e12 // ~year 33658 in seconds; anything above is millis
+		if v >= millisCutoff {
+			v /= 1000
+		}
+		return int64(v), true
+	}
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(s)); err == nil {
+			return t.Unix(), true
+		}
+	}
+	return 0, false
+}
+
+// duration renders the window as a wait: resets_in_seconds is preferred (it
+// needs no clock agreement), reset_after_seconds next, and the resets_at unix
+// timestamp only when no countdown is present.
+func (w rateLimitWindow) duration() time.Duration {
+	if v, ok := asSeconds(w.ResetsInSeconds); ok {
+		return time.Duration(v * float64(time.Second))
+	}
+	if v, ok := asSeconds(w.ResetAfterSeconds); ok {
+		return time.Duration(v * float64(time.Second))
+	}
+	if at, ok := asUnixSeconds(w.ResetsAt); ok {
+		if delay := time.Until(time.Unix(at, 0)); delay > 0 {
+			return delay
+		}
+	}
+	return 0
+}
+
+// parseRateLimitReset extracts the reset window a provider states in its 429
+// BODY. Several backends that omit a Retry-After header describe the wait in
+// the payload instead, and there is no single shape: the ChatGPT/codex backend
+// nests everything under "error" —
+//
+//	{"error":{"type":"usage_limit_reached","plan_type":"plus",
+//	          "limit_window_minutes":300,"resets_at":1795645507,
+//	          "resets_in_seconds":8574}}
+//
+// — while openrouter-style providers put resets_at / reset_after_seconds at the
+// top level. Both are accepted. Without this the proxy fell back to its 2s
+// exponential ladder and re-probed a window-limited account every few seconds.
+func parseRateLimitReset(body []byte) time.Duration {
+	var payload struct {
+		rateLimitWindow
+		Error *rateLimitWindow `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return 0
+	}
+	if d := payload.duration(); d > 0 {
+		return d
+	}
+	if payload.Error != nil {
+		return payload.Error.duration()
+	}
+	return 0
+}
+
+// anthropicErrorBody rewrites an upstream error body into the Anthropic error
+// envelope Claude Code parses. Non-Anthropic backends answer with their own
+// shapes — the codex backend's {"type":"usage_limit_reached","message":...},
+// FastAPI's {"detail":...}, bare strings — and passing those through left the
+// client with an error it could not classify (and, on a 429, could not tell
+// from a malformed response). A body already in the Anthropic envelope is
+// returned byte-identical so provider detail is never lost.
+func anthropicErrorBody(status int, body []byte) []byte {
+	var probe struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Message string `json:"message"`
+		Detail  any    `json:"detail"`
+	}
+	if err := json.Unmarshal(body, &probe); err == nil {
+		switch probe.Error.Type {
+		case "api_error", "rate_limit_error", "invalid_request_error", "authentication_error",
+			"permission_error", "not_found_error", "request_too_large", "overloaded_error":
+			return body // already Anthropic-shaped
+		}
+	}
+	msg := ""
+	if err := json.Unmarshal(body, &probe); err == nil {
+		switch {
+		case probe.Error.Message != "":
+			msg = probe.Error.Message
+		case probe.Message != "":
+			msg = probe.Message
+		case probe.Type != "":
+			msg = probe.Type
+		case probe.Detail != nil:
+			if s, ok := probe.Detail.(string); ok {
+				msg = s
+			} else if b, err := json.Marshal(probe.Detail); err == nil {
+				msg = string(b)
+			}
+		}
+	}
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		msg = strings.TrimSpace(string(body))
+	}
+	if msg == "" {
+		msg = http.StatusText(status)
+	}
+	if len(msg) > 2000 {
+		msg = msg[:2000]
+	}
+	typ := "api_error"
+	switch {
+	case status == http.StatusTooManyRequests:
+		typ = "rate_limit_error"
+	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:
+		typ = "invalid_request_error"
+	case status == http.StatusUnauthorized:
+		typ = "authentication_error"
+	case status == http.StatusForbidden:
+		typ = "permission_error"
+	case status == http.StatusNotFound:
+		typ = "not_found_error"
+	case status == http.StatusRequestEntityTooLarge:
+		typ = "request_too_large"
+	case status == http.StatusServiceUnavailable:
+		typ = "overloaded_error"
+	}
+	out, err := json.Marshal(map[string]any{
+		"type":  "error",
+		"error": map[string]any{"type": typ, "message": msg},
+	})
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // forwardTo marshals the OpenAI request and sends it to one gateway route,
 // returning the marshalled payload and raw upstream response. The Responses-API
 // kind (codex-sub) is translated to the Responses wire format and posted to
@@ -2157,6 +2503,7 @@ func chunksToOpenAIResponse(chunks []chatChunk) openAIResponse {
 	var resp openAIResponse
 	var text strings.Builder
 	var usage *chatUsage
+	finish := ""
 	for _, c := range chunks {
 		if resp.ID == "" {
 			resp.ID = c.ID
@@ -2165,6 +2512,12 @@ func chunksToOpenAIResponse(chunks []chatChunk) openAIResponse {
 			usage = c.Usage
 		}
 		for _, ch := range c.Choices {
+			// The Responses adapter reports the turn's ending in finish_reason
+			// (stop for response.completed, length for an incomplete turn). Keep
+			// the last one: dropping it made a truncated turn look clean.
+			if ch.FinishReason != "" {
+				finish = ch.FinishReason
+			}
 			if ch.Delta.Content != "" {
 				text.WriteString(ch.Delta.Content)
 			}
@@ -2184,7 +2537,10 @@ func chunksToOpenAIResponse(chunks []chatChunk) openAIResponse {
 		}
 	}
 	if text.Len() > 0 && len(resp.Choices) == 0 {
-		choice := openAIChoice{Index: 0, FinishReason: "stop"}
+		if finish == "" {
+			finish = "stop"
+		}
+		choice := openAIChoice{Index: 0, FinishReason: finish}
 		choice.Message.Role = "assistant"
 		choice.Message.Content = text.String()
 		resp.Choices = append(resp.Choices, choice)
@@ -2199,10 +2555,10 @@ func chunksToOpenAIResponse(chunks []chatChunk) openAIResponse {
 // streamResponse streams the upstream response to the client. For the
 // Responses-API kind the upstream body is a Responses SSE stream that is first
 // translated into chat-completions chunks, which relayStream then converts to
-// the Anthropic SSE stream Claude Code reads. routeIdx is the serving route's
-// pool index (-1 for a non-pool selectable/worker route); it is parked on a
-// degenerate empty turn so the next turn starts on a healthier route.
-func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, model, kind string, routeIdx int) {
+// the Anthropic SSE stream Claude Code reads. The serving route is parked on
+// a degenerate empty turn so the next turn starts on a healthier route; park
+// state is keyed by upstream identity, so non-pool routes park correctly too.
+func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, model, kind string, route Upstream) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -2221,9 +2577,9 @@ func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, resp *ht
 		// connection drop, stall) is a transport condition, not the route
 		// serving empty turns — neither gets a park, just the log line.
 		if errors.Is(err, errEmptyTurn) {
-			s.parkRoute(routeIdx)
-			log.Printf("ultra-zen proxy stream: empty turn from %s (text_blocks=%d tool_blocks=%d output_tokens=%d); parking route %d",
-				model, st.textBlocks, len(st.toolStarted), st.output, routeIdx)
+			s.parkRoute(route)
+			log.Printf("ultra-zen proxy stream: empty turn from %s (text_blocks=%d tool_blocks=%d output_tokens=%d); parking route %s/%s",
+				model, st.textBlocks, len(st.toolStarted), st.output, route.Provider, route.Model)
 		} else {
 			log.Printf("ultra-zen proxy stream: %v", err)
 		}
@@ -2233,7 +2589,7 @@ func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, resp *ht
 	// park so a future failure starts a fresh 5-minute cooldown, not an
 	// escalated one. The main forward loop already cleared the cooldown on the
 	// 200, so this is a redundant-but-harmless safety net for the stream path.
-	s.clearRouteCooldown(routeIdx)
+	s.clearRouteCooldown(route)
 }
 
 // writeError emits an Anthropic-shaped error response.
@@ -2253,6 +2609,34 @@ func writeError(w http.ResponseWriter, status int, typ, message string) {
 
 func httpClient() *http.Client {
 	return &http.Client{Timeout: 0} // no overall timeout; streaming can be long
+}
+
+// rewindingBody wraps an upstream response body so a peeked prefix is replayed
+// before the remaining stream, while Close still releases the underlying
+// connection. io.NopCloser would have swallowed Close, and net/http only
+// cancels the upstream request context (reaping the connection) once the body
+// is closed or fully read — an unclosed peeked body leaked the upstream
+// goroutine for as long as the handler had it open.
+type rewindingBody struct {
+	prefix []byte
+	rest   io.ReadCloser
+}
+
+func (b *rewindingBody) Read(p []byte) (int, error) {
+	if len(b.prefix) > 0 {
+		n := copy(p, b.prefix)
+		b.prefix = b.prefix[n:]
+		return n, nil
+	}
+	return b.rest.Read(p)
+}
+
+func (b *rewindingBody) Close() error { return b.rest.Close() }
+
+// rewindPeeked replaces resp.Body with a ReadCloser that replays prefix and
+// still closes the original body.
+func rewindPeeked(body io.ReadCloser, prefix []byte) io.ReadCloser {
+	return &rewindingBody{prefix: prefix, rest: body}
 }
 
 // Port returns the configured listen port.
