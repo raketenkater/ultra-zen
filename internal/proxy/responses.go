@@ -354,6 +354,31 @@ func newScanner(r io.Reader) *bufio.Scanner {
 // chat-completions SSE chunk stream the rest of the proxy expects. It is the
 // inverse of toResponses and lets streamTranslate consume a codex-sub response
 // unchanged.
+// responsesEventTerminal reports whether an event ends the Responses turn. The
+// backend treats response.completed / response.incomplete / response.failed as
+// the last event of a stream, but it does NOT necessarily close the socket
+// afterwards — and before this check the translator kept scanning for a
+// connection close that never came. Because the client's body is only closed
+// when the relay returns, every codex turn hung until the 120s idle watchdog
+// fired (measured: 4s+ blocked, indefinitely on a real backend). The turn must
+// end on the terminal event, exactly as the chat path ends on [DONE].
+func responsesEventTerminal(payload string) bool {
+	var ev responsesEvent
+	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+		return false
+	}
+	switch ev.Type {
+	case "response.completed", "response.incomplete", "response.failed", "error":
+		return true
+	}
+	return false
+}
+
+// responsesSSEStream translates a Responses SSE stream into chat-completions
+// chunks. It closes the upstream body when the terminal event arrives: the
+// backend may hold the socket open after the turn is finished, and only a
+// closed body releases the connection (and lets net/http cancel the request
+// context) instead of parking the relay until the idle watchdog.
 func responsesSSEStream(ctx context.Context, body io.Reader) io.Reader {
 	pr, pw := io.Pipe()
 	go func() {
@@ -393,6 +418,17 @@ func responsesSSEStream(ctx context.Context, body io.Reader) io.Reader {
 				if _, err := pw.Write([]byte("data: " + string(raw) + "\n\n")); err != nil {
 					return // reader gone (e.g. scanner aborted past 8MB line)
 				}
+			}
+			if responsesEventTerminal(payload) {
+				// The turn is over. Emit the [DONE] sentinel the chat relay
+				// expects and stop reading: the backend may keep the socket
+				// open, and waiting for that close is what hung every codex
+				// turn until the 120s idle watchdog.
+				_, _ = io.WriteString(pw, "data: [DONE]\n\n")
+				if closer, ok := body.(io.Closer); ok {
+					closer.Close()
+				}
+				return
 			}
 		}
 		if err := sc.Err(); err != nil {

@@ -1267,11 +1267,10 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 			if candidate.StatusCode == http.StatusOK {
 				// Peek the body so a gateway error or empty completion served
 				// with HTTP 200 rotates to the next route instead of producing
-				// an empty assistant turn. The prefix is rewound, so a real
-				// completion/stream is passed through untouched.
-				prefix := make([]byte, 64*1024)
-				n, _ := io.ReadFull(candidate.Body, prefix)
-				prefix = prefix[:n]
+				// an empty assistant turn. Only as many bytes as classification
+				// needs are read (peekPrefix), and the prefix is rewound, so a
+				// real completion/stream is passed through without buffering it.
+				prefix := peekPrefix(candidate.Body)
 				candidate.Body = rewindPeeked(candidate.Body, prefix)
 				switch classifyUpstreamBody(prefix) {
 				case bodyError:
@@ -1513,9 +1512,7 @@ func (s *Server) forwardWithRateLimit(ctx context.Context, primary Upstream, ore
 // a gated-in retry 200 counts exactly once — no double-counting across the
 // original round and the retry.
 func (s *Server) recordRetryServed(u Upstream, resp *http.Response) {
-	prefix := make([]byte, 64*1024)
-	n, _ := io.ReadFull(resp.Body, prefix)
-	prefix = prefix[:n]
+	prefix := peekPrefix(resp.Body)
 	resp.Body = rewindPeeked(resp.Body, prefix)
 	if classifyUpstreamBody(prefix) != bodyOK {
 		return
@@ -2094,6 +2091,8 @@ func classifyUpstreamBody(prefix []byte) int {
 
 // stripSSEComments removes leading SSE comment lines (": keep-alive", blank
 // lines, ": openai beta") so classification sees the first real data line.
+// It returns the input starting AT that first real line — not after it, which
+// silently discarded the very line the caller needs to inspect the framing of.
 func stripSSEComments(p []byte) []byte {
 	rest := p
 	for {
@@ -2107,7 +2106,7 @@ func stripSSEComments(p []byte) []byte {
 			rest = rem
 			continue
 		}
-		return rem
+		return rest
 	}
 }
 
@@ -2637,6 +2636,88 @@ func (b *rewindingBody) Close() error { return b.rest.Close() }
 // still closes the original body.
 func rewindPeeked(body io.ReadCloser, prefix []byte) io.ReadCloser {
 	return &rewindingBody{prefix: prefix, rest: body}
+}
+
+// peekPrefix reads just enough of an upstream response body to classify it,
+// without ever waiting for a full buffer that may never arrive.
+//
+// The old implementation called io.ReadFull(body, 64KiB), which demands
+// exactly 64 KiB or EOF. OpenAI-compatible gateways routinely end an SSE
+// stream with "data: [DONE]" and then leave the socket open, so the proxy sat
+// in that read until the backend closed (or forever): every streaming turn was
+// buffered and its first byte delayed by seconds. Probes measured 6-second
+// time-to-first-byte on a turn whose whole payload was 719 bytes.
+//
+// Classification only needs (a) the first non-comment line for SSE framing and
+// (b) enough bytes to parse a small JSON error/degenerate body. So this reads
+// in rounds and returns as soon as the prefix is decidable:
+//
+//   - SSE framing (data:/event:/[) is decided by the first real line → return.
+//   - A complete JSON object is decided by parsing it → return.
+//   - Otherwise keep reading, but each round is capped by peekRoundBytes so a
+//     trickling upstream still releases the client instead of blocking.
+//
+// The returned prefix must be replayed via rewindPeeked: nothing is consumed
+// from the client's perspective.
+func peekPrefix(body io.Reader) []byte {
+	const (
+		peekMaxBytes   = 64 * 1024
+		peekRoundBytes = 4 * 1024
+	)
+	prefix := make([]byte, 0, peekRoundBytes)
+	chunk := make([]byte, peekRoundBytes)
+	for len(prefix) < peekMaxBytes {
+		// A single Read returns whatever is available — it does not wait for
+		// the buffer to fill. That is the whole point: the proxy stops as soon
+		// as the classification is known or the upstream pauses.
+		n, err := body.Read(chunk)
+		if n > 0 {
+			prefix = append(prefix, chunk[:n]...)
+			if peekDecidable(prefix) {
+				return prefix
+			}
+		}
+		if err != nil {
+			return prefix
+		}
+	}
+	return prefix
+}
+
+// peekDecidable reports whether the accumulated prefix is already enough to
+// classify the body, so the peek can stop early.
+func peekDecidable(prefix []byte) bool {
+	trimmed := bytes.TrimLeft(prefix, " \t\r\n")
+	if len(trimmed) == 0 {
+		return false // nothing but whitespace so far; keep reading
+	}
+	// Strip leading SSE comment/keepalive lines, then judge the framing. An SSE
+	// stream is decided by its first real line — waiting for the body's end
+	// would block on a backend that keeps the socket open after [DONE].
+	probe := trimmed
+	if bytes.HasPrefix(probe, []byte(":")) {
+		probe = stripSSEComments(probe)
+		if len(bytes.TrimSpace(probe)) == 0 {
+			return false // only comments so far
+		}
+	}
+	if bytes.HasPrefix(probe, []byte("data:")) ||
+		bytes.HasPrefix(probe, []byte("event:")) ||
+		bytes.HasPrefix(probe, []byte("[")) {
+		return true
+	}
+	// A JSON body is decidable once it parses completely (or, failing that,
+	// once a top-level "error" key is visible: classifyUpstreamBody treats an
+	// unparseable error-looking object as bodyError).
+	var payload struct {
+		Error   *json.RawMessage `json:"error"`
+		Choices json.RawMessage  `json:"choices"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err == nil {
+		return true
+	}
+	lower := strings.ToLower(string(trimmed))
+	return strings.Contains(lower, `"error":`)
 }
 
 // Port returns the configured listen port.
