@@ -667,7 +667,7 @@ func TestRouteOrderPutsSelectedFirst(t *testing.T) {
 	// entries (primary + 2 fallbacks), so 3 routes — but glm-5.2 first and
 	// only once.
 	sel := s.modelRoute["glm-5.2"]
-	routes := s.routeOrder(sel)
+	routes := s.routeOrder(sel, 0)
 	if len(routes) != 3 {
 		t.Fatalf("expected 3 distinct routes, got %d: %+v", len(routes), routes)
 	}
@@ -861,6 +861,85 @@ func TestWorkerSplitRoutesBackgroundRequests(t *testing.T) {
 	}
 	if gotModels[2] != "deepseek-v4-flash" {
 		t.Errorf("unknown /model id sent to %q, want primary deepseek-v4-flash (not worker)", gotModels[2])
+	}
+}
+
+// TestWorkerSplitFollowsWorkerToItsOwnGateway covers the cross-provider worker
+// leak: the session is launched on Zen with a worker on a different gateway,
+// then a mid-session /model switch moves the primary to a third provider. The
+// worker split used to swap ONLY the model id onto the CURRENT primary's
+// endpoint, so every background sub-agent request was posted to the switched-to
+// gateway's base with the worker's (foreign) model id — a hard 400 on every
+// background turn. The worker route must be used whole: its own base and its
+// own model.
+func TestWorkerSplitFollowsWorkerToItsOwnGateway(t *testing.T) {
+	type hit struct{ model string }
+	var zenHits, workerHits, otherHits []hit
+	server := func(dst *[]hit) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var oreq openAIRequest
+			if err := json.NewDecoder(r.Body).Decode(&oreq); err != nil {
+				t.Errorf("decode: %v", err)
+			}
+			*dst = append(*dst, hit{model: oreq.Model})
+			w.Write([]byte(`{"id":"r","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		}))
+	}
+	zen := server(&zenHits)
+	defer zen.Close()
+	workerSrv := server(&workerHits)
+	defer workerSrv.Close()
+	other := server(&otherHits)
+	defer other.Close()
+
+	s := New(Config{
+		Provider:    "opencode-go",
+		BaseURL:     zen.URL,
+		APIKey:      "k",
+		Model:       "deepseek-v4-flash",
+		WorkerModel: "mimo-v2.5",
+		Upstreams: []Upstream{
+			{Provider: "opencode-go", BaseURL: zen.URL, APIKey: "k", Model: "deepseek-v4-flash"},
+			{Provider: "openrouter", BaseURL: workerSrv.URL, APIKey: "w", Model: "mimo-v2.5"},
+			{Provider: "groq", BaseURL: other.URL, APIKey: "o", Model: "other-model"},
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	send := func(body string) int {
+		rec := httptest.NewRecorder()
+		s.handleMessages(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		return rec.Code
+	}
+
+	// Move the session's primary to the groq gateway, as a /model switch does.
+	if _, err := s.SwitchModel("other-model"); err != nil {
+		t.Fatal(err)
+	}
+	// Main loop on the new primary: stays on groq.
+	if code := send(`{"model":"other-model","max_tokens":100,
+		"messages":[{"role":"user","content":"hi"}],
+		"tools":[{"name":"AskUserQuestion","description":"ask","input_schema":{"type":"object","properties":{}}}]}`); code != 200 {
+		t.Fatalf("main-loop request status = %d", code)
+	}
+	// Background sub-agent, no explicit pick: must go to the WORKER's gateway.
+	if code := send(`{"model":"other-model","max_tokens":100,
+		"messages":[{"role":"user","content":"hi"}],
+		"tools":[{"name":"Bash","description":"run","input_schema":{"type":"object","properties":{}}}]}`); code != 200 {
+		t.Fatalf("background request status = %d", code)
+	}
+
+	if len(otherHits) != 1 || otherHits[0].model != "other-model" {
+		t.Fatalf("switched-to gateway hits = %v, want exactly one other-model (main loop only)", otherHits)
+	}
+	if len(workerHits) != 1 || workerHits[0].model != "mimo-v2.5" {
+		t.Fatalf("worker gateway hits = %v, want exactly one mimo-v2.5", workerHits)
+	}
+	if len(zenHits) != 0 {
+		t.Fatalf("launch gateway received %v, want none after the switch", zenHits)
 	}
 }
 

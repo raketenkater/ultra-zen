@@ -74,6 +74,20 @@ func codexClientVersion() string {
 	return "0.147.0"
 }
 
+// resetCodexGlobalsForProvider clears the codex-subscription globals unless the
+// FINAL launch provider is codex. codexSub/codexAccountID are set whenever the
+// subscription is detected (--provider codex, or a TUI codex-sub pick), but a
+// later TUI pick or free-pool promotion can reassign the provider away from
+// codex. Left stale they switch the proxy to the Responses wire protocol on a
+// non-codex base and send the ChatGPT-Account-ID header to a third-party
+// gateway — every turn fails while the banner still looks normal.
+func resetCodexGlobalsForProvider(provider string) {
+	if provider != "codex" {
+		codexSub = false
+		codexAccountID = ""
+	}
+}
+
 // modelFlag is a repeatable, comma-friendly model list. Keeping each selected
 // model explicit makes a free pool deterministic while still allowing the
 // convenient `--free-model a,b,c` spelling.
@@ -208,10 +222,11 @@ type advertisedModel struct {
 // buildAdvertisedCatalog merges the full model catalogs of every reachable
 // provider into (a) the list Claude Code's /model command shows (cfg.Models)
 // and (b) the selectable upstreams that make each advertised model routable.
-// The primary provider's catalog comes first; OpenRouter, opencode Zen, then
-// the BYO free tiers follow. This deliberately widens the advertised/routable
-// set beyond the capped automatic-rotation pool so /model no longer hides a
-// provider's models — while leaving the rotation pool (cfg.Fallbacks) unchanged.
+// The primary provider's catalog comes first; OpenRouter, opencode Zen, the
+// ChatGPT subscription, then the BYO free tiers follow. This deliberately
+// widens the advertised/routable set beyond the capped automatic-rotation pool
+// so /model no longer hides a provider's models — while leaving the rotation
+// pool (cfg.Fallbacks) unchanged.
 //
 // primaryProvider is the active provider, selectedID the launch model the caller
 // already routes via its primary Upstream. The selected model is omitted from
@@ -229,6 +244,7 @@ func buildAdvertisedCatalog(
 	key, zenKey, openRouterKey string,
 	freeTierKeys map[string]string,
 	primaryKind, accountID string,
+	codexList []models.Model, codexKey, codexAccountID string,
 ) ([]proxy.ModelInfo, []proxy.Upstream) {
 	var advs []advertisedModel
 	seen := map[string]bool{}
@@ -255,6 +271,13 @@ func buildAdvertisedCatalog(
 	if primaryProvider != "openrouter" {
 		add("openrouter", openRouterList)
 	}
+	// The ChatGPT subscription, when the codex CLI is logged in. It is not a
+	// free tier (Free is false), so it never enters the rotation pool — but it
+	// must be advertised so /model and `uz switch` can reach it from a session
+	// that was launched on another provider.
+	if primaryProvider != "codex" {
+		add("codex", codexList)
+	}
 	for _, p := range byoProviders {
 		if p == primaryProvider {
 			continue // already merged via primaryList
@@ -270,6 +293,8 @@ func buildAdvertisedCatalog(
 			return zenKey
 		case p == "openrouter":
 			return openRouterKey
+		case p == "codex":
+			return codexKey
 		default:
 			return freeTierKeys[p]
 		}
@@ -288,9 +313,16 @@ func buildAdvertisedCatalog(
 			Provider: a.provider, BaseURL: a.m.Base, APIKey: routeKey(a.provider),
 			Model: a.m.ID, ContextLength: a.m.ContextLength,
 		}
-		if a.provider == primaryProvider {
+		switch {
+		case a.provider == primaryProvider:
 			u.Kind = primaryKind
 			u.AccountID = accountID
+		case a.provider == "codex":
+			// The Responses wire protocol + account header are per-backend, not
+			// per-provider-name: without them an advertised codex model would be
+			// posted to /chat/completions unauthenticated.
+			u.Kind = proxy.UpstreamResponses
+			u.AccountID = codexAccountID
 		}
 		selectable = append(selectable, u)
 	}
@@ -302,9 +334,50 @@ func buildAdvertisedCatalog(
 // only offers providers whose credentials were discovered, so this path never
 // opens another prompt; it resolves the same flag/env/store/auth precedence as
 // the normal startup path and verifies the model list again before launch.
+// resolveAgainstFullCatalog finds modelID in the already-loaded list and, on
+// a miss, retries against the provider's COMPLETE catalog before giving up.
+//
+// list is narrowed, and not only for the TUI: without --all-models every
+// entry point loads the Zen and BYO free tiers only, and caps OpenRouter's
+// paid block to the most-used hundred of four hundred odd. So a perfectly
+// real model — one the search screen just showed priced and listed, or one
+// typed straight onto the command line — is routinely absent from it.
+//
+// Getting this wrong is worse than a bad error message. main's pool-promotion
+// branch treats a missing primary as a dead route and silently launches
+// something else, so a user who asked for xiaomi/mimo-v2.6-pro got a session
+// on GLM-5.2 without being told. Only a model that is genuinely not served
+// should ever reach that fallback.
+//
+// reload is called at most once, and only on a miss; a reload error leaves
+// the original list and key untouched, because a transient catalog failure
+// must not also destroy the list the caller already had.
+func resolveAgainstFullCatalog(list []models.Model, key, modelID string, reload func() ([]models.Model, string, error)) (*models.Model, []models.Model, string) {
+	if found := models.Find(list, modelID); found != nil {
+		return found, list, key
+	}
+	if reload == nil {
+		return nil, list, key
+	}
+	full, fullKey, err := reload()
+	if err != nil {
+		return nil, list, key
+	}
+	found := models.Find(full, modelID)
+	if found == nil {
+		return nil, list, key
+	}
+	return found, full, fullKey
+}
+
 func loadTUIProvider(client *http.Client, provider, authPath, openRouterFlag, apiFlag string, allModels bool) ([]models.Model, string, error) {
 	switch {
-	case provider == "codex-sub":
+	// Both spellings reach the ChatGPT subscription: the TUI names it
+	// "codex-sub", the rest of the program (advertised ids, usage rows,
+	// session records, RecordRecentRoute) uses the canonical "codex". Without
+	// this case a TUI pick of a "codex" row — e.g. from "Recently used" after
+	// a --provider codex launch — aborts with `unknown TUI provider "codex"`.
+	case provider == "codex-sub", provider == "codex":
 		// Re-detect the ChatGPT subscription (same path as the --provider codex
 		// startup); sets the global flags so the proxy gets the Responses kind
 		// and account id.
@@ -394,6 +467,12 @@ func main() {
 		cmdKeys(os.Args[2:])
 		return
 	}
+	// `switch` retargets the model of the session running in this directory,
+	// without restarting Claude Code. See switch.go.
+	if len(os.Args) > 1 && os.Args[1] == "switch" {
+		cmdSwitch(os.Args[2:])
+		return
+	}
 	// `usage` (alias `statusline`) prints a one-line per-provider usage snapshot
 	// for Claude Code's statusline from the running proxy. Missing proxy => print
 	// "no running ultra-zen proxy" and exit 0 so the statusline never error-spams.
@@ -407,6 +486,11 @@ func main() {
 	// missing keys. See setup.go and setup_providers.go.
 	if len(os.Args) > 1 && os.Args[1] == "setup" {
 		cmdSetup(os.Args[2:])
+		return
+	}
+	// `update` upgrades the running binary to the latest release from GitHub.
+	if len(os.Args) > 1 && os.Args[1] == "update" {
+		cmdUpdate(os.Args[2:])
 		return
 	}
 
@@ -593,6 +677,15 @@ func main() {
 		default:
 			i++
 		}
+	}
+
+	// Normalize provider aliases AFTER the trailing-arg rescan, which may have
+	// overwritten --provider (e.g. `uz glm-5.3 --provider codex-sub`). The
+	// canonical name for the auto-detected ChatGPT subscription is "codex";
+	// "codex-sub" is the TUI's spelling of the same backend.
+	switch *provider {
+	case "codex-sub":
+		*provider = "codex"
 	}
 
 	freeModels, freePoolRequested := applySavedFreePool(freeModels, modelID, cliWorkerRequested)
@@ -804,7 +897,7 @@ func main() {
 	if modelID == "" {
 		var workerPick, fastPick, resumeID, tuiProvider string
 		var quit bool
-		res := tui.Run(list, *provider, buildResumeOption(), *allModels)
+		res := tui.Run(list, *provider, buildResumeOptions(), *allModels)
 		modelID, tuiProvider, workerPick, fastPick, resumeID, quit = res.Choice, res.Provider, res.Worker, res.Fast, res.ResumeSessionID, res.Quit
 		tuiFreePool = res.FreePool
 		if resumeID != "" {
@@ -820,6 +913,13 @@ func main() {
 			list, key, err = loadTUIProvider(httpClient, tuiProvider, *authPath, *openRouterKey, *apiKey, *allModels)
 			if err != nil {
 				die(fmt.Errorf("load TUI provider %s: %w", tuiProvider, err))
+			}
+			// The TUI names the auto-detected subscription "codex-sub"; the rest
+			// of the program uses the canonical "codex" name so advertised ids
+			// (claude-codex-*), usage rows and session records stay identical to a
+			// CLI launch.
+			if tuiProvider == "codex-sub" {
+				tuiProvider = "codex"
 			}
 			*provider = tuiProvider
 		}
@@ -844,7 +944,10 @@ func main() {
 		// A combo selected after configuring the pool must not re-enable both.
 		*workerModel = ""
 	}
-	selected := models.Find(list, modelID)
+	var selected *models.Model
+	selected, list, key = resolveAgainstFullCatalog(list, key, modelID, func() ([]models.Model, string, error) {
+		return loadTUIProvider(httpClient, *provider, *authPath, *openRouterKey, *apiKey, true)
+	})
 	if selected == nil && len(freeModels) > 0 {
 		// The configured primary is no longer served by its provider (e.g. a
 		// stale saved pool route). Promote the first still-available route
@@ -877,7 +980,7 @@ func main() {
 	if selected == nil {
 		die(fmt.Errorf("model %q not found; run `ultra-zen --list` to see available models", modelID))
 	}
-	models.RecordRecent(selected.ID)
+	models.RecordRecentRoute(*provider, selected.ID)
 	models.RecordCombo(selected.ID, *workerModel)
 
 	// Build a provider-aware free pool. Permanent daily/free-allocation limits
@@ -972,6 +1075,44 @@ func main() {
 	if *provider == "opencode-go" {
 		zenPoolKey, zenList, zenLoaded = key, list, true
 	}
+
+	// ensureCodex lazily loads the ChatGPT subscription catalog when the codex
+	// CLI is logged in, so an opencode-go/OpenRouter/BYO session can offer the
+	// subscription's models at /model and route to them via `uz switch`. It never
+	// prompts and never fails the launch: no login (or an unreadable catalog)
+	// simply leaves codex out of the catalog. A live catalog fetch is preferred;
+	// the codex CLI's own models_cache.json is the offline fallback.
+	var codexCatalog []models.Model
+	var codexToken, codexAcct string
+	codexLoaded := false
+	if *provider == "codex" && codexSub {
+		codexToken, codexAcct, codexCatalog, codexLoaded = key, codexAccountID, list, true
+	}
+	ensureCodex := func() error {
+		if codexLoaded {
+			return nil
+		}
+		cred, ok := codex.Detect()
+		if !ok {
+			return fmt.Errorf("codex CLI is not logged in to a ChatGPT subscription")
+		}
+		if cred.NeedsRefresh() {
+			if err := codex.Refresh(httpClient, cred); err == nil {
+				cred, _ = codex.Detect()
+			}
+		}
+		fetched, err := models.ListCodexSub(httpClient, models.CodexSubBase, cred.AccessToken, cred.AccountID, codexClientVersion())
+		if err != nil {
+			cached, cacheErr := models.ListCodexModelsFromCache(models.CodexSubBase)
+			if cacheErr != nil {
+				return err
+			}
+			fetched = cached
+		}
+		codexToken, codexAcct, codexCatalog, codexLoaded = cred.AccessToken, cred.AccountID, fetched, true
+		return nil
+	}
+
 	ensureZen := func() error {
 		if zenLoaded {
 			return nil
@@ -1226,6 +1367,16 @@ func main() {
 	// return immediately when already loaded, so this is safe and repeatable
 	// regardless of which free-pool branch ran above. A provider with no key is
 	// simply absent from the catalog.
+	// codexSub/codexAccountID are package globals set whenever the ChatGPT
+	// subscription was detected — including by an earlier `--provider codex`
+	// attempt that a later TUI pick or free-pool promotion replaced (both
+	// reassign *provider after the codex branch ran). They must describe the
+	// FINAL provider: a non-codex primary that inherited them would be posted
+	// to {OpenRouter|Zen base}/responses with the Responses wire protocol and
+	// the ChatGPT-Account-ID header — every turn fails while the banner still
+	// reports a normal launch. Clear them here, after every *provider change
+	// and before the kind/account are read below.
+	resetCodexGlobalsForProvider(*provider)
 	primaryKind := ""
 	if codexSub {
 		primaryKind = proxy.UpstreamResponses
@@ -1237,11 +1388,15 @@ func main() {
 			_ = ensureFreeTier(p)
 		}
 	}
+	if *provider != "codex" {
+		_ = ensureCodex()
+	}
 	modelInfos, selectable := buildAdvertisedCatalog(
 		*provider, selected.ID,
 		list, zenList, openRouterList, freeTierLists, autoSourceOrder,
 		key, zenPoolKey, openRouterPoolKey, freeTierKeys,
 		primaryKind, codexAccountID,
+		codexCatalog, codexToken, codexAcct,
 	)
 
 	// Start the proxy.
@@ -1381,6 +1536,19 @@ func main() {
 	go models.RefreshIntelligenceMaybe(nil)
 
 	env := claude.Env(srv.BaseURL(), selected.ID, fast, selected.ContextLength)
+	// A stale ANTHROPIC_MODEL inherited from the launching shell must not shadow
+	// the model the user just picked. Claude Code reads that variable in
+	// preference to the model saved by /model and reports it as "new sessions use
+	// that while it is set" — so a variable left over from an earlier session
+	// silently pins every session launched from that shell, and the user's pick
+	// appears not to take effect. ultra-zen sets ANTHROPIC_MODEL to the selected
+	// model for the claude child (see claude.Env); the *launcher's* own
+	// environment is what leaks, so clear it here for the proxy and this process
+	// too, and say so when one was found.
+	if stale := os.Getenv("ANTHROPIC_MODEL"); stale != "" && stale != selected.ID {
+		fmt.Fprintf(os.Stderr, "  note       ignored inherited ANTHROPIC_MODEL=%s (this session uses %s)\n", stale, selected.ID)
+		_ = os.Unsetenv("ANTHROPIC_MODEL")
+	}
 
 	// Resolve the ultra-zen binary path so the Workflow PreToolUse hook can
 	// invoke `ultra-zen workflow-hook` by absolute path (works even if ultra-zen
@@ -1426,7 +1594,20 @@ func main() {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	// A live launch records its proxy so `uz switch` can find THIS conversation's
+	// proxy rather than whichever one wrote the shared cache file last.
+	if sessionSpec != nil {
+		markSessionLive(cacheDir, sessionSpec.ID, srv.BaseURL())
+	}
 	runErr := cmd.Run()
+	if sessionSpec != nil {
+		if sw := srv.LastModelSwitch(); sw != nil {
+			fmt.Fprintf(os.Stderr, "[ultra-zen] model switched during the session: %s (%s). `uz resume` will reopen on it.\n", sw.Model, sw.Provider)
+			sessionLaunchArgs = applySwitchToLaunchArgs(sessionLaunchArgs, selected.ID, sw.Model, sw.Provider)
+			selected.ID = sw.Model
+			*provider = sw.Provider
+		}
+	}
 	// Record on exit as well as on launch: the workflow run ID is assigned
 	// inside Claude Code, so only now is the resume handle complete.
 	refreshSessionRecord(cacheDir, sessionSpec, *provider, selected.ID, *workerModel, *fastModel, *port, sessionLaunchArgs)

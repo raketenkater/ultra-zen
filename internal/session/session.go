@@ -62,6 +62,13 @@ type Record struct {
 	LaunchArgs  []string  `json:"launch_args,omitempty"`
 	Workflow    *Workflow `json:"workflow,omitempty"`
 
+	// ProxyURL is the per-session proxy this launch talks to. Several ultra-zen
+	// sessions can run at once, each with its own proxy on its own port, so
+	// ~/.cache/ultra-zen/proxy.json (last writer wins) cannot say which proxy
+	// belongs to which conversation. `uz switch` uses this to retarget the right
+	// one. Set at launch, cleared when the launch exits.
+	ProxyURL string `json:"proxy_url,omitempty"`
+
 	// Resumable reports whether the Claude Code transcript behind this record
 	// still exists. It is judged at read time (see List) and never persisted.
 	Resumable bool `json:"-"`
@@ -337,4 +344,20 @@ func ProjectKey(workDir string) string {
 	key = strings.ReplaceAll(key, "/", "-")
 	key = strings.ReplaceAll(key, ".", "-")
 	return key
+}
+
+// MarkLive records the proxy URL serving this launch so `uz switch` can find
+// the right proxy while several sessions are live. It is best-effort (a
+// concurrent write or a pruned record is not worth failing a launch over) and
+// is set once, at launch, because the session's proxy does not change.
+func MarkLive(cacheDir, sessionID, proxyURL string) error {
+	if cacheDir == "" || sessionID == "" {
+		return nil
+	}
+	rec, err := Load(cacheDir, sessionID)
+	if err != nil {
+		return err
+	}
+	rec.ProxyURL = proxyURL
+	return Save(cacheDir, rec)
 }

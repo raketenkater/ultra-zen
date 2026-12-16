@@ -29,7 +29,13 @@ const (
 	CohereBase       = "https://api.cohere.ai/compatibility/v1"
 	ModelScopeBase   = "https://api-inference.modelscope.ai/v1"
 	ModelScopeCNBase = "https://api-inference.modelscope.cn/v1"
-	SAIABase         = "https://chat-ai.academiccloud.de/v1"
+	// ModelScopeWebBase hosts the web API that serves the account's Magicube
+	// points balance (/openapi/v1/magicubes/balance). It is a different host
+	// from the inference endpoint above but accepts the same API key as a
+	// Bearer token. The .cn host rejects the .ai key (401) and exposes no
+	// equivalent endpoint we can read.
+	ModelScopeWebBase = "https://www.modelscope.ai"
+	SAIABase          = "https://chat-ai.academiccloud.de/v1"
 	// CodexSubBase is the ChatGPT subscription backend the codex CLI talks to.
 	// It serves the OpenAI Responses API (POST /responses) and a model catalog
 	// at GET /models — NOT chat/completions. There is deliberately no /v1
@@ -109,6 +115,13 @@ type Model struct {
 	// some models and dated for others; use normalizeSlug to match it against
 	// ranking permaslugs. Empty when the gateway does not report it.
 	CanonicalSlug string
+	// Price is the model's published per-token cost, normalised to $/M. Only
+	// OpenRouter publishes one; every other gateway ultra-zen speaks to
+	// (Zen go/main, Groq, Cerebras, ModelScope, SAIA, Cohere, HuggingFace)
+	// returns a catalog with no pricing at all, so Price.Known is false there
+	// and the picker must say "credits"/"free" rather than print a number it
+	// does not have.
+	Price Price
 }
 
 // List fetches all usable models for the given API key: every model on the
@@ -169,9 +182,10 @@ func ListZenFree(httpClient *http.Client, apiKey string) ([]Model, error) {
 // We read context_length from the metadata so autocompaction can be set from
 // the model's real context window instead of a hardcoded guess.
 type apiModelEntry struct {
-	ID            string `json:"id"`
-	ContextLength int    `json:"context_length"`
-	CanonicalSlug string `json:"canonical_slug"`
+	ID            string      `json:"id"`
+	ContextLength int         `json:"context_length"`
+	CanonicalSlug string      `json:"canonical_slug"`
+	Pricing       *apiPricing `json:"pricing"`
 }
 
 // normalizeSlug strips a trailing -YYYYMMDD date suffix from a model slug so
@@ -484,6 +498,7 @@ func ListOpenRouter(httpClient *http.Client, apiKey string) ([]Model, error) {
 				Base:          OpenRouterBase,
 				Free:          true,
 				ContextLength: e.ContextLength,
+				Price:         e.Pricing.price(),
 			})
 		}
 	}
@@ -515,6 +530,7 @@ func ListOpenRouterAll(httpClient *http.Client, apiKey string) ([]Model, error) 
 			Free:          strings.Contains(e.ID, ":free") || e.ID == "openrouter/free",
 			ContextLength: e.ContextLength,
 			CanonicalSlug: e.CanonicalSlug,
+			Price:         e.Pricing.price(),
 		})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -561,6 +577,7 @@ func listOpenRouterRankedAt(base string, httpClient *http.Client, apiKey string)
 			Free:          strings.Contains(e.ID, ":free") || e.ID == "openrouter/free",
 			ContextLength: e.ContextLength,
 			CanonicalSlug: e.CanonicalSlug,
+			Price:         e.Pricing.price(),
 		})
 	}
 	rank := fetchOpenRouterRankingAt(base, httpClient, apiKey)
@@ -1117,10 +1134,11 @@ func BaseForProvider(provider string) string {
 		return ModelScopeBase
 	case "saia":
 		return SAIABase
-	case "codex":
+	case "codex", "codex-sub":
 		// The auto-detected ChatGPT subscription backend (the only codex route
 		// the recheck poller can reach with the shared token; a user-specified
-		// local endpoint is not a constant base).
+		// local endpoint is not a constant base). "codex-sub" is accepted as the
+		// TUI's provider name for the same backend.
 		return CodexSubBase
 	default:
 		return ""

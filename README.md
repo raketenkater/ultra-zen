@@ -227,6 +227,69 @@ stored at `~/.config/ultra-zen/free-pool.json`, restored after a restart, and
 also applies to direct `ultra-zen <model>` launches. An explicit
 `--free-model` or `--worker` flag overrides the saved cycle.
 
+The five most recent resumable sessions for the current directory are pinned
+above the catalog, each labelled with the model it ran under and how long ago
+it was — Enter reopens one instead of starting fresh.
+
+Below them sits **recently used**: the last models you launched, newest first,
+across every provider. The catalog groups below already sort their own recents
+to the top, but that only helps inside one group — the models you alternate
+between usually live on different gateways. The cursor opens on the top row,
+so relaunching the last model is a single Enter.
+
+```
+recently used · 5
+❯ xiaomi/mimo-v2.6-pro                                          openrouter
+  GLM 5.2                                                 modelscope  free
+  GLM 5.3 Flash                                                 saia  free
+  GLM 5.3 Flash                          openrouter  paid  $0.150/M  1280k
+```
+
+Each row names the provider it was reached through, since the same model is
+served by several at different prices. A row shows no price or context window
+when the model is outside that provider's displayed catalog (OpenRouter caps
+its paid block) — it still launches, because the launch resolves against the
+provider's full catalog.
+
+### Model search (`s`)
+
+Press `s` in the selector to search every provider at once. Type a model name
+and each match is listed with every route that reaches it, with what each one
+costs:
+
+```
+search · glm5
+
+  GLM 5                              2 routes  from $0.600/M
+❯   openrouter · z-ai/glm-5             paid  $0.600/M  200k
+      8 providers                                1.7x spread
+      → GMICloud       $0.600/M  out $1.92/M  198k  fp8  99%
+      → StreamLake    $0.600/M  out $1.92/M  193k  fp8  100%
+      → Baidu         $0.700/M  out $2.24/M  198k  fp8  100%
+      → SiliconFlow   $0.950/M  out $2.55/M  200k  fp8  100%
+      → Z.AI           $1.00/M  out $3.20/M  198k  fp8  100%
+    opencode-go · glm-5                  paid  credits  195k
+  GLM 5.2                           6 routes  free available
+    openrouter · z-ai/glm-5.2:free                 free  32k
+    openrouter · z-ai/glm-5.2          paid  $0.650/M  1024k
+```
+
+Matching is fuzzy, so `glm5`, `glm 5` and `v4-flash` all find what you mean.
+Routes are ordered free first, then cheapest published input rate. Enter
+launches the route under the cursor.
+
+Under an OpenRouter route the indented `→` rows break out the upstream
+providers actually serving that model, cheapest first, with input and output
+rates, context window, quantization and 30-minute uptime. This is usually the
+most useful part: the same weights routinely differ by **5x** between
+upstreams (DeepSeek V4 Flash ranges from $0.04/M to $0.21/M across 15
+providers). ultra-zen sends its traffic to OpenRouter and OpenRouter chooses
+the upstream, so these rows inform rather than pin — they are not selectable.
+
+Prices come from the provider catalogs themselves and are never estimated. A
+gateway that publishes no per-token rate — the Zen tiers bill against a
+balance — reads `credits`, not a made-up number.
+
 ### Backends
 
 **opencode Zen** (default, `--provider opencode-go`): reads your opencode API
@@ -354,6 +417,31 @@ Interactive launches record the finalized TUI model, provider, worker/pool,
 and relevant pacing/port flags. Selecting the TUI's Resume row therefore
 reopens the recorded provider directly instead of opening another picker or
 falling back to the default provider.
+
+### Changing the model mid-session
+
+A Claude Code session's model is fixed at launch: `/model` only saves a default
+for *new* sessions, and the running client keeps sending the id ultra-zen
+exported at startup. To actually change what answers your next turn, without
+restarting the conversation:
+
+```bash
+uz switch --list                  # what this session can switch to
+uz switch glm-5.3                 # bare gateway id
+uz switch claude-saia-qwen3.8-27b # the id /model shows
+```
+
+The switch rebinds the running proxy, so the very next turn is served by the new
+model; the recorded session is updated too, so `uz resume` reopens on it. A bare
+id that several providers offer resolves to the provider the session launched
+on (the same list `uz --list` shows). An unknown model is refused rather than
+binding the session to a route that cannot answer — and the reply's `model`
+field always names the route that actually served the turn, so a fallback can
+never masquerade as your pick.
+
+`uz switch` finds the session by working directory and its own recorded proxy
+URL, so it is safe with several sessions live at once; `--session <id>` or
+`--port <port>` name one explicitly.
 
 ### Resilient free-model pool
 
@@ -515,6 +603,13 @@ budget (`--effort ultracode`): the injected `--settings` payload carries
 always wins.
 
 ### Web research
+The launcher adds research guidance: inspect local evidence first, then consult
+current primary sources for unfamiliar designs, backend/API support, significant
+approach comparisons and unexplained failures. Reuse findings, cite sources and
+validate locally. Routine edits do not require a web search. This is model
+guidance, not a guarantee that research occurred. Custom appended prompts are
+merged with this guidance, preserving the user's other arguments.
+
 The Anthropic-only `WebSearch` tool cannot run against the local proxy, so
 when `uvx` is present it is disabled and replaced with a no-key DuckDuckGo MCP
 (`mcp__ddg-search__search`, `mcp__ddg-search__fetch_content`). The three flags
@@ -533,6 +628,8 @@ ultra-zen setup                   # install binary + uz symlink, verify PATH
 ultra-zen setup providers         # key status table + add missing keys
 ultra-zen sessions                # list recorded resumable sessions (this dir)
 ultra-zen resume                  # reopen the newest one
+ultra-zen switch <model>          # change the model of the RUNNING session
+ultra-zen switch --list           # models that session can switch to
 ultra-zen usage                   # one-line per-provider usage (statusline hook)
 ultra-zen workflow-hook           # internal: Workflow stallMs rewrite (PreToolUse)
 ```
@@ -541,6 +638,29 @@ ultra-zen workflow-hook           # internal: Workflow stallMs rewrite (PreToolU
 alias `statusline` prints `[OR $0.013 left] [Zen 5h 42% · wk 10%] …`-style
 tokens and degrades to "no running ultra-zen proxy" so it never error-spams a
 statusline hook.
+
+## Testing
+
+```bash
+make test          # unit tests, race detector
+make e2e           # end-to-end: drives the built binary as a subprocess
+go test ./... -short   # everything except e2e
+```
+
+The `e2e/` package installs and runs ultra-zen the way a user does —
+`install.sh`, `uz setup`, `uz keys set`, `--list`, a real launch, `uz sessions`,
+`uz usage` — and asserts on what the binary printed and wrote. It owns no
+internals: no package under test is imported.
+
+It is hermetic. Every network call goes to a local fake (`--codex-url` for the
+provider catalog, a `curl` shim on PATH for the release tarball), every path it
+would write outside the checkout is redirected into a temp dir, `claude` on PATH
+is a recorder script, and provider key environment variables are blanked. No
+API keys, no network, no root, nothing left behind.
+
+CI runs it as its own step. Everything else in CI builds the binary and throws
+it away, so this is the only thing that checks the parts between the packages —
+which is where the bugs have been.
 
 ## Project layout
 

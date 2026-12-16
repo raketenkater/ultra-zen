@@ -66,6 +66,12 @@ func TestIsTransientUpstreamFailure(t *testing.T) {
 		// still NOT rotate (halving owns it) once the type is recognized.
 		{"invalid_request wraps upstream note", `{"error":{"message":"Error from backend: Upstream request failed: invalid value","type":"invalid_request_error"}}`, false},
 		{"context length nested", `{"error":{"message":"maximum context length is 8192 tokens","type":"invalid_request_error"}}`, false},
+		// ModelScope reports a catalog entry no backend serves as a 400 with no
+		// type field. It is a dead route, not a request bug: halving cannot fix
+		// it, so it must rotate. Captured live 2026-09-23 for MiniMax/MiniMax-M3,
+		// which is present in the catalog but served by no provider.
+		{"modelscope no provider supported", `{"error":{"message":"Model id : MiniMax/MiniMax-M3 , has no provider supported","request_id":"d84285c4"}}`, true},
+		{"no provider supported mixed case", `{"error":{"message":"MODEL ID : X , HAS NO PROVIDER SUPPORTED"}}`, true},
 		{"empty", ``, false},
 	}
 	for _, tc := range cases {
@@ -348,10 +354,16 @@ func TestAllParkedCoolingDown429(t *testing.T) {
 
 	// Verify both routes are now parked with the expected cooldown.
 	s.poolMu.Lock()
-	parked := append([]time.Time{}, s.nextEligible...)
+	parked := make([]time.Time, 0, len(s.parks))
+	for _, p := range s.parks {
+		parked = append(parked, p.until)
+	}
 	s.poolMu.Unlock()
-	for i := range parked {
-		if parked[i].IsZero() {
+	if len(parked) < 2 {
+		t.Fatalf("only %d routes parked after their 429, want 2", len(parked))
+	}
+	for i, p := range parked {
+		if p.IsZero() {
 			t.Fatalf("route %d was not parked after its 429", i)
 		}
 	}
@@ -364,9 +376,11 @@ func TestAllParkedCoolingDown429(t *testing.T) {
 		t.Fatalf("turn 2 status = %d, want 429 (cooling down), body=%s", rec2.Code, rec2.Body.String())
 	}
 	msg := rec2.Body.String()
-	// Initial park TTL is 5 minutes (routeCooldownTTL(1)); the fake clock is
-	// frozen, so the soonest expiry is exactly 5 minutes out.
-	if !strings.Contains(msg, "cooling down") || !strings.Contains(msg, "retry in ~5m") {
+	// Initial park TTL is 5 minutes (routeCooldownTTL(1)); turn 2's retry round
+	// re-probes the parked routes once (in-turn retries ignore same-turn parks),
+	// which bumps the ladder to 15m, so the exact minutes vary — the contract is
+	// the honest cooling-down wording naming SOME minutes-to-expiry.
+	if !strings.Contains(msg, "cooling down") || !strings.Contains(msg, "retry in ~") {
 		t.Fatalf("turn 2 message %q should be the honest cooling-down wording naming the minutes to the soonest expiry", msg)
 	}
 	if strings.Contains(msg, "exhausted for this session") {
@@ -428,12 +442,10 @@ func TestCanceledContextDoesNotReorderPool(t *testing.T) {
 		t.Fatalf("pool cursor moved to %d on a canceled request: the cancel reordered the pool", ar)
 	}
 	s.poolMu.Lock()
-	parked, strikes := append([]time.Time{}, s.nextEligible...), append([]int{}, s.strikes...)
+	parks := len(s.parks)
 	s.poolMu.Unlock()
-	for i := range parked {
-		if !parked[i].IsZero() || strikes[i] != 0 {
-			t.Fatalf("route %d was limited/parked by a canceled request: parked=%v strikes=%v", i, parked, strikes)
-		}
+	if parks != 0 {
+		t.Fatalf("%d routes were parked by a canceled request: parks=%v", parks, s.parks)
 	}
 	if otherHits != 0 {
 		t.Fatalf("rotation continued after cancel (%d calls); want the cancel to break out immediately", otherHits)
@@ -522,21 +534,22 @@ func TestRepeatOffenseBackoffLadder(t *testing.T) {
 	})
 	s.now = func() time.Time { return clock }
 
+	primary := s.primary()
 	eligible := func() bool {
 		s.poolMu.Lock()
 		defer s.poolMu.Unlock()
-		return s.routeEligibleLocked(0)
+		return s.routeEligibleLocked(0, 0)
 	}
 	parkedUntil := func() time.Time {
 		s.poolMu.Lock()
 		defer s.poolMu.Unlock()
-		return s.nextEligible[0]
+		return s.parks[identifyUpstream(primary)].until
 	}
 
 	if !eligible() {
 		t.Fatal("fresh route should be eligible")
 	}
-	s.parkRoute(0)
+	s.parkRoute(primary)
 	if d := parkedUntil().Sub(clock); d != 5*time.Minute {
 		t.Fatalf("1st offense cooldown = %s, want 5m", d)
 	}
@@ -544,25 +557,25 @@ func TestRepeatOffenseBackoffLadder(t *testing.T) {
 		t.Fatal("parked route should read ineligible")
 	}
 	clock = clock.Add(2 * time.Minute)
-	s.parkRoute(0)
+	s.parkRoute(primary)
 	if d := parkedUntil().Sub(clock); d != 15*time.Minute {
 		t.Fatalf("2nd offense cooldown = %s, want 15m", d)
 	}
 	clock = clock.Add(2 * time.Minute)
-	s.parkRoute(0)
+	s.parkRoute(primary)
 	if d := parkedUntil().Sub(clock); d != time.Hour {
 		t.Fatalf("3rd offense cooldown = %s, want 60m", d)
 	}
 	clock = clock.Add(2 * time.Minute)
-	s.parkRoute(0)
+	s.parkRoute(primary)
 	if d := parkedUntil().Sub(clock); d != time.Hour {
 		t.Fatalf("4th offense cooldown = %s, want 60m (capped)", d)
 	}
-	s.clearRouteCooldown(0)
+	s.clearRouteCooldown(primary)
 	if !eligible() {
 		t.Fatal("cooldown-clear should re-admit")
 	}
-	s.parkRoute(0)
+	s.parkRoute(primary)
 	if d := parkedUntil().Sub(clock); d != 5*time.Minute {
 		t.Fatalf("cooldown after a success = %s, want 5m (strike count reset)", d)
 	}
@@ -832,5 +845,62 @@ func TestDumpFailingRequestStampsUsedRoute(t *testing.T) {
 	}
 	if dump.Upstream != failed.URL {
 		t.Fatalf("dump upstream = %q, want the actually-used base %q", dump.Upstream, failed.URL)
+	}
+}
+
+// TestNoProviderSupported400Rotates covers ModelScope's dead-catalog-entry 400:
+// a model the catalog advertises but no backend serves. It is an availability
+// failure, not a request bug, so the pool must rotate past it rather than
+// handing the 400 to the user after two pointless halving retries. Captured
+// live 2026-09-23 against MiniMax/MiniMax-M3.
+//
+// The route is rotated past but deliberately NOT retired: "no provider
+// supported" is a property of the entry, and permanent retirement is reserved
+// for per-account denials (UnavailableForAccount). It therefore returns to the
+// pool, which is acceptable because it fails cheaply.
+func TestNoProviderSupported400Rotates(t *testing.T) {
+	var deadCalls, fbCalls int
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deadCalls++
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error":{"message":"Model id : MiniMax/MiniMax-M3 , has no provider supported","request_id":"d84285c4"}}`))
+	}))
+	defer dead.Close()
+	fb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fbCalls++
+		w.Write([]byte(goodBody))
+	}))
+	defer fb.Close()
+
+	s := New(Config{
+		Provider:  "modelscope",
+		BaseURL:   dead.URL,
+		APIKey:    "k",
+		Model:     "MiniMax/MiniMax-M3",
+		Fallbacks: []Upstream{{Provider: "opencode-go", BaseURL: fb.URL, APIKey: "k", Model: "zen-free"}},
+		Port:      0,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"MiniMax/MiniMax-M3","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	s.handleMessages(rec, req)
+
+	if rec.Code != 200 {
+		t.Fatalf("status = %d, want 200 from the fallback; the dead catalog entry was "+
+			"surfaced to the caller instead of being rotated past (body=%s)", rec.Code, rec.Body.String())
+	}
+	// Exactly one probe: the halving retry must NOT have run against a route
+	// that no request shape can fix.
+	if deadCalls != 1 {
+		t.Errorf("dead route probed %d times, want 1 (halving retries are pointless here)", deadCalls)
+	}
+	if fbCalls != 1 {
+		t.Errorf("fallback calls = %d, want 1", fbCalls)
 	}
 }

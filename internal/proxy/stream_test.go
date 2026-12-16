@@ -395,30 +395,49 @@ func streamingResp(body string) *http.Response {
 func TestStreamDegenerateCooldownParkEscalatesAndClears(t *testing.T) {
 	s := New(Config{Provider: "opencode-go", BaseURL: "http://up", APIKey: "k", Model: "m"})
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	const routeIdx = 0 // the only pool route (no fallbacks)
-
-	// Degenerate turn 1: parks route 0 on the 5-minute rung.
-	s.streamResponse(httptest.NewRecorder(), req, streamingResp(degenerateStreamBody()), "m", "", routeIdx)
-	if s.strikes[routeIdx] != 1 {
-		t.Fatalf("after 1st degenerate turn strikes[%d] = %d, want 1", routeIdx, s.strikes[routeIdx])
+	route := s.primary() // the only pool route (no fallbacks)
+	key := identifyUpstream(route)
+	strikes := func() int {
+		s.poolMu.Lock()
+		defer s.poolMu.Unlock()
+		p := s.parks[key]
+		if p == nil {
+			return 0
+		}
+		return p.strikes
 	}
-	if s.nextEligible[routeIdx].IsZero() {
-		t.Fatalf("route %d not parked after 1st degenerate turn", routeIdx)
+	parkedUntil := func() time.Time {
+		s.poolMu.Lock()
+		defer s.poolMu.Unlock()
+		p := s.parks[key]
+		if p == nil {
+			return time.Time{}
+		}
+		return p.until
+	}
+
+	// Degenerate turn 1: parks the route on the 5-minute rung.
+	s.streamResponse(httptest.NewRecorder(), req, streamingResp(degenerateStreamBody()), "m", "", route)
+	if strikes() != 1 {
+		t.Fatalf("after 1st degenerate turn strikes = %d, want 1", strikes())
+	}
+	if parkedUntil().IsZero() {
+		t.Fatalf("route not parked after 1st degenerate turn")
 	}
 
 	// Degenerate turn 2: escalates to the 15-minute rung.
-	s.streamResponse(httptest.NewRecorder(), req, streamingResp(degenerateStreamBody()), "m", "", routeIdx)
-	if s.strikes[routeIdx] != 2 {
-		t.Fatalf("after 2nd degenerate turn strikes[%d] = %d, want 2 (repeat-offense ladder)", routeIdx, s.strikes[routeIdx])
+	s.streamResponse(httptest.NewRecorder(), req, streamingResp(degenerateStreamBody()), "m", "", route)
+	if strikes() != 2 {
+		t.Fatalf("after 2nd degenerate turn strikes = %d, want 2 (repeat-offense ladder)", strikes())
 	}
 
 	// A genuine completion clears the park so a future failure starts fresh.
-	s.streamResponse(httptest.NewRecorder(), req, streamingResp(goodStreamBody()), "m", "", routeIdx)
-	if s.strikes[routeIdx] != 0 {
-		t.Fatalf("after a good completion strikes[%d] = %d, want 0", routeIdx, s.strikes[routeIdx])
+	s.streamResponse(httptest.NewRecorder(), req, streamingResp(goodStreamBody()), "m", "", route)
+	if strikes() != 0 {
+		t.Fatalf("after a good completion strikes = %d, want 0", strikes())
 	}
-	if !s.nextEligible[routeIdx].IsZero() {
-		t.Fatalf("route %d cooldown not cleared after a good completion", routeIdx)
+	if !parkedUntil().IsZero() {
+		t.Fatalf("route cooldown not cleared after a good completion")
 	}
 
 	// A relay that died mid-stream AFTER real content was handed to the user
@@ -426,11 +445,11 @@ func TestStreamDegenerateCooldownParkEscalatesAndClears(t *testing.T) {
 	// stream that emits "half thought" then hits premature EOF (no finish, no
 	// [DONE]).
 	deadResp := streamingResp("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half thought\"}}]}\n\n")
-	s.streamResponse(httptest.NewRecorder(), req, deadResp, "m", "", routeIdx)
-	if s.strikes[routeIdx] != 0 {
-		t.Fatalf("relay that died after real content must not park; strikes[%d] = %d, want 0", routeIdx, s.strikes[routeIdx])
+	s.streamResponse(httptest.NewRecorder(), req, deadResp, "m", "", route)
+	if strikes() != 0 {
+		t.Fatalf("relay that died after real content must not park; strikes = %d, want 0", strikes())
 	}
-	if !s.nextEligible[routeIdx].IsZero() {
-		t.Fatalf("relay that died after real content must not park; nextEligible[%d] set", routeIdx)
+	if !parkedUntil().IsZero() {
+		t.Fatalf("relay that died after real content must not park; park still set")
 	}
 }

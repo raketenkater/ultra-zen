@@ -982,6 +982,12 @@ func TestFastStepExplicitModel(t *testing.T) {
 // cursor opens on the last-used model (the MRU store's newest id), so the
 // common path is open → Enter. The default is resolved at Run time; the test
 // drives the same selectDefault the real program runs.
+//
+// The assertion is on which MODEL the cursor is on, not which row type. The
+// last-used model appears twice on the screen — once in the recently-used
+// section and once in its provider group — and which of the two the cursor
+// prefers is a layout decision, while "the cursor is on the last-used model"
+// is the actual contract.
 func TestDefaultSelectionIsLastUsed(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	models.RecordRecent("second-choice")
@@ -996,12 +1002,18 @@ func TestDefaultSelectionIsLastUsed(t *testing.T) {
 	configureList(&l)
 	m.list = l
 	m.selectDefault()
-	mi, ok := m.list.SelectedItem().(modelItem)
-	if !ok {
-		t.Fatalf("default selection = %T, want a modelItem", m.list.SelectedItem())
+
+	var got string
+	switch row := m.list.SelectedItem().(type) {
+	case modelItem:
+		got = row.m.ID
+	case recentModelItem:
+		got = row.id
+	default:
+		t.Fatalf("default selection = %T, want a launchable model row", m.list.SelectedItem())
 	}
-	if mi.m.ID != "first-choice" {
-		t.Fatalf("default selection = %q, want the last-used model first-choice", mi.m.ID)
+	if got != "first-choice" {
+		t.Fatalf("default selection = %q, want the last-used model first-choice", got)
 	}
 }
 
@@ -1035,7 +1047,7 @@ func TestDefaultSelectionFallsBackToFirstModel(t *testing.T) {
 // with ResumeSessionID set and no model choice.
 func TestEnterOnResumeRowQuitsWithSessionID(t *testing.T) {
 	m := newCatalogTestModel()
-	m.resume = &ResumeOption{SessionID: "abc-123", Label: "glm-5.2", Description: "2026-08-30 10:00"}
+	m.resumes = []ResumeOption{{SessionID: "abc-123", Label: "glm-5.2", Description: "2h ago"}}
 	l := list.New(m.startItems(), columnDelegate{}, 80, 30)
 	configureList(&l)
 	m.list = l
@@ -1241,7 +1253,7 @@ func TestOneScreenRenderShape(t *testing.T) {
 	}})
 	m := model{
 		all: ms, provider: "opencode-go", subtitle: "opencode Zen", step: stepCombo, catalog: &catalog,
-		resume: &ResumeOption{SessionID: "abc", Label: "zen-paid", Description: "2026-08-30 09:12"},
+		resumes: []ResumeOption{{SessionID: "abc", Label: "zen-paid", Description: "3h ago"}},
 		usage: map[string]usageSnapshot{
 			"openrouter": {Provider: "openrouter", Usage: &proxy.ProviderUsage{
 				Name: "openrouter", Kind: proxy.UsageCredits, Exhausted: true,

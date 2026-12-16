@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/raketenkater/ultra-zen/internal/session"
 	"github.com/raketenkater/ultra-zen/internal/tui"
@@ -29,6 +30,9 @@ type sessionSpec struct {
 	Resume   bool
 	Workflow *session.Workflow
 	Cached   int
+	// ProxyURL describes the live launch so `uz switch` can find the proxy
+	// serving this exact conversation (many sessions may be live at once).
+	ProxyURL string
 }
 
 // claudeProjectsDir is where Claude Code keeps per-project session state.
@@ -81,38 +85,78 @@ func resolveSessionTarget(cacheDir, workDir, value string) (session.Record, erro
 	return rec, nil
 }
 
-// buildResumeOption checks for a resumable session recorded for the current
-// directory and, if one exists, describes it for the TUI's opening screen.
-// Only sessions whose Claude Code transcript still exists are offered, and
-// when none is, it returns nil so the picker shows no resume row at all.
-// The label names the model and the recorded time, because the newest record
-// is the last launch — after a mid-session /model switch that is not
-// necessarily the session the user was just in; the timestamp is what lets
-// them tell which conversation the row reopens.
-func buildResumeOption() *tui.ResumeOption {
+// maxResumeOptions caps how many recorded sessions the picker offers. The
+// list is pinned above the whole model catalog, so it is spending the most
+// valuable rows on screen; five reaches back through a normal day's work
+// without pushing the models themselves below the fold.
+const maxResumeOptions = 5
+
+// buildResumeOptions describes the most recent resumable sessions recorded for
+// the current directory, newest first, for the TUI's opening screen. Only
+// sessions whose Claude Code transcript still exists are offered; with none,
+// it returns nil and the picker shows no resume rows at all.
+//
+// Each row is labelled with the model the session ran under, because that is
+// the only thing distinguishing one recorded conversation from another — and
+// after a mid-session /model switch the newest record is the last launch, not
+// necessarily the session the user was last in. The relative age disambiguates
+// two runs of the same model.
+func buildResumeOptions() []tui.ResumeOption {
 	workDir, err := os.Getwd()
 	if err != nil {
 		return nil
 	}
-	rec, err := session.Latest(sessionCacheDir(), workDir, claudeProjectsDir())
+	records, err := session.List(sessionCacheDir(), workDir, claudeProjectsDir())
 	if err != nil {
 		return nil
 	}
+	var out []tui.ResumeOption
+	for _, rec := range records {
+		if !rec.Resumable {
+			// List returns dead records too (it only prunes the old ones);
+			// offering a session whose transcript is gone hands the user a
+			// row that cannot open.
+			continue
+		}
+		out = append(out, resumeOptionFor(rec))
+		if len(out) == maxResumeOptions {
+			break
+		}
+	}
+	return out
+}
+
+// resumeOptionFor renders one record as a picker row: the model it ran under,
+// then its age and any recoverable workflow state.
+func resumeOptionFor(rec session.Record) tui.ResumeOption {
 	label := rec.Model
 	if label == "" {
 		label = rec.SessionID
 	}
-	label = fmt.Sprintf("%s · %s", label, rec.Recorded.Local().Format("2006-01-02 15:04"))
-	desc := rec.Recorded.Local().Format("2006-01-02 15:04")
-	if !rec.Resumable {
-		// Only reachable when no projects dir was resolvable; Latest would
-		// otherwise have skipped this record. Say so rather than offer a corpse.
-		desc = "no transcript · " + desc
-	}
+	desc := humanAge(time.Since(rec.Recorded))
 	if wf, cached := session.LatestRun(claudeProjectsDir(), rec.WorkDir, rec.SessionID); wf != nil {
-		desc = fmt.Sprintf("%s · workflow %s: %d agents cached", desc, wf.RunID, cached)
+		desc = fmt.Sprintf("%s · %d agents cached", desc, cached)
 	}
-	return &tui.ResumeOption{SessionID: rec.SessionID, Label: label, Description: desc}
+	return tui.ResumeOption{SessionID: rec.SessionID, Label: label, Description: desc}
+}
+
+// humanAge renders how long ago a session ran, at the coarsest unit that still
+// separates it from its neighbours. An absolute timestamp forces the reader to
+// do the subtraction themselves, and in a list of five same-day sessions the
+// date half of it is identical noise on every row.
+func humanAge(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	case d < 7*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	default:
+		return fmt.Sprintf("%dw ago", int(d.Hours()/(24*7)))
+	}
 }
 
 // sessionSpecFromRecord turns a recorded session into a launch spec,
@@ -146,6 +190,7 @@ func recordSession(cacheDir string, spec *sessionSpec, provider, model, workerMo
 		Port:        port,
 		LaunchArgs:  launchArgs,
 		Workflow:    spec.Workflow,
+		ProxyURL:    spec.ProxyURL,
 	}
 	if err := session.Save(cacheDir, rec); err != nil {
 		fmt.Fprintf(os.Stderr, "[ultra-zen] could not record session for resume: %v\n", err)
@@ -256,9 +301,19 @@ func refreshSessionRecord(cacheDir string, spec *sessionSpec, provider, model, w
 	}
 	if spec.Resume {
 		// A resumed session keeps its original recorded shape; only the
-		// workflow pointer is refreshed above.
+		// workflow pointer (and the live-launch fields) are refreshed.
 		if rec, err := session.Load(cacheDir, spec.ID); err == nil {
 			rec.Workflow = spec.Workflow
+			// A switch during a resumed session must still be remembered, or the
+			// next resume silently reverts to the model it reopened with.
+			if rec.Model != model || (provider != "" && rec.Provider != provider) {
+				rec.LaunchArgs = applySwitchToLaunchArgs(rec.LaunchArgs, rec.Model, model, provider)
+				rec.Model, rec.Provider = model, provider
+			}
+			// This launch's proxy is about to die with the process; leaving the
+			// URL behind would make `uz switch` probe a dead port after every
+			// resume.
+			rec.ProxyURL = ""
 			if saveErr := session.Save(cacheDir, rec); saveErr != nil {
 				fmt.Fprintf(os.Stderr, "[ultra-zen] could not update session record: %v\n", saveErr)
 			}
@@ -326,6 +381,54 @@ func parseSessionResumeArgs(args []string) (target string, overrides []string) {
 		}
 	}
 	return target, overrides
+}
+
+// applySwitchToLaunchArgs rewrites a recorded launch argv so it names the model
+// the session ended on. The launch shape is not fixed — a TUI launch records
+// `<model> --provider ...`, while a command-line launch records its flags
+// verbatim and the model can sit anywhere among them — so the old model id is
+// located by value rather than by position. A --model flag wins when present,
+// then the first bare token equal to the old id, and only as a last resort the
+// leading positional.
+func applySwitchToLaunchArgs(args []string, oldModel, newModel, newProvider string) []string {
+	out := append([]string(nil), args...)
+	for i := 0; i+1 < len(out); i++ {
+		if out[i] == "--model" {
+			out[i+1] = newModel
+			return setLaunchFlag(out, "--provider", newProvider)
+		}
+	}
+	if oldModel != "" {
+		for i, tok := range out {
+			if tok == oldModel {
+				out[i] = newModel
+				return setLaunchFlag(out, "--provider", newProvider)
+			}
+		}
+	}
+	if len(out) > 0 && !strings.HasPrefix(out[0], "-") {
+		out[0] = newModel
+	}
+	return setLaunchFlag(out, "--provider", newProvider)
+}
+
+// setLaunchFlag replaces a valued flag in place, or appends it.
+func setLaunchFlag(args []string, flag, value string) []string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag {
+			out := append([]string(nil), args...)
+			out[i+1] = value
+			return out
+		}
+	}
+	for i := range args {
+		if strings.HasPrefix(args[i], flag+"=") {
+			out := append([]string(nil), args...)
+			out[i] = flag + "=" + value
+			return out
+		}
+	}
+	return append(args, flag, value)
 }
 
 // applyResumeOverrides layers override flags onto a recorded launch,
@@ -493,5 +596,15 @@ func cmdSessionResume(target string, overrides []string) {
 		}
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+// markSessionLive publishes the live proxy URL for this session id.
+func markSessionLive(cacheDir, sessionID, proxyURL string) {
+	if cacheDir == "" || sessionID == "" || proxyURL == "" {
+		return
+	}
+	if err := session.MarkLive(cacheDir, sessionID, proxyURL); err != nil {
+		fmt.Fprintf(os.Stderr, "[ultra-zen] could not mark session live for `uz switch`: %v\n", err)
 	}
 }
