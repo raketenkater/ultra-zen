@@ -77,7 +77,7 @@ func updateLatest() {
 	// Normalize: compare without leading "v" prefix.
 	remote := strings.TrimPrefix(ver, "v")
 	if remote == Version {
-		fmt.Fprintln(stdout, "already up to date (" + Version + ")")
+		fmt.Fprintln(stdout, "already up to date ("+Version+")")
 		return
 	}
 	if err := doUpdate(ver); err != nil {

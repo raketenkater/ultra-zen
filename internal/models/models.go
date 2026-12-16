@@ -35,7 +35,7 @@ const (
 	// Bearer token. The .cn host rejects the .ai key (401) and exposes no
 	// equivalent endpoint we can read.
 	ModelScopeWebBase = "https://www.modelscope.ai"
-	SAIABase         = "https://chat-ai.academiccloud.de/v1"
+	SAIABase          = "https://chat-ai.academiccloud.de/v1"
 	// CodexSubBase is the ChatGPT subscription backend the codex CLI talks to.
 	// It serves the OpenAI Responses API (POST /responses) and a model catalog
 	// at GET /models — NOT chat/completions. There is deliberately no /v1
